@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fin de Mois — édition 2026</title>
+<meta name="description" content="Le jeu de plateau entre potes où tu essaies de survivre jusqu'au Jour de paye. Jusqu'à 6 joueurs, dans le navigateur.">
+<meta name="theme-color" content="#ffd23f">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect x='4' y='8' width='56' height='52' rx='10' fill='%23ffd23f' stroke='%23111' stroke-width='5'/><rect x='4' y='8' width='56' height='16' rx='8' fill='%23ff3b5c' stroke='%23111' stroke-width='5'/><text x='32' y='53' font-size='28' font-family='Arial' font-weight='900' text-anchor='middle' fill='%23111'>31</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body data-screen="home">
+<div id="conn" class="conn" role="status" aria-live="polite"></div>
+
+<!-- ═══════════ ACCUEIL ═══════════ -->
+<section id="home" class="screen">
+  <div class="home-wrap">
+    <div class="hero">
+      <div class="cal-badge" aria-hidden="true"><span class="cal-top">DÉC.</span><b>31</b><span class="cal-bot">JOUR DE PAYE</span></div>
+      <h1 class="logo-big">Fin<br>de Mois<span class="ed">édition 2026</span></h1>
+      <p class="tagline">Factures, notifs, bons plans douteux et loto entre potes : tiens jusqu’au <b>Jour de paye</b>. Le plus gros capital gagne.</p>
+      <ul class="pitch">
+        <li>👥 2 à 6 joueurs, chacun sur son tel</li>
+        <li>🔗 Un lien à envoyer, rien à installer</li>
+        <li>⏱️ ≈ 20 min par mois à 4</li>
+      </ul>
+    </div>
+    <div class="home-card">
+      <p id="home-invite" class="invite"></p>
+      <p id="home-msg" class="home-msg" hidden></p>
+      <label class="field"><span>Ton pseudo</span><input id="home-name" maxlength="16" autocomplete="nickname" placeholder="ex. Léa" enterkeyhint="go"></label>
+      <div id="home-online">
+        <button id="btn-create" class="btn primary xl">🎲 Créer une partie</button>
+        <button id="btn-resume" class="btn" hidden></button>
+        <div class="or"><span>ou</span></div>
+        <form id="join-form" class="join">
+          <input id="home-code" maxlength="5" placeholder="CODE" autocapitalize="characters" autocomplete="off" spellcheck="false" aria-label="Code de la partie">
+          <button class="btn hot" type="submit">Rejoindre</button>
+        </form>
+        <p class="hint">Pas de potes sous la main ? <a href="?local=1">Mode test local (même écran + bots)</a></p>
+      </div>
+      <div id="home-local" hidden>
+        <p class="hint">🧪 <b>Mode test local</b> : plusieurs joueurs sur le même écran et/ou des bots. Aucun réseau nécessaire.</p>
+        <button id="btn-local-new" class="btn primary xl">Nouvelle partie locale</button>
+        <button id="btn-local-resume" class="btn" hidden>↩︎ Reprendre la partie locale</button>
+        <p class="hint"><a href="./">← Jouer en ligne avec un lien</a></p>
+      </div>
+      <div class="connecting-box"><div class="spinner"></div><p>Connexion à la partie…</p><button id="home-cancel" class="btn ghost small">Annuler</button></div>
+    </div>
+  </div>
+  <footer class="foot">Parodie libre et non officielle, inspirée d’un classique des jeux de société. Applis, marques et personnes des cartes : fictives.</footer>
+</section>
+
+<!-- ═══════════ LOBBY ═══════════ -->
+<section id="lobby" class="screen" hidden>
+  <div class="lobby-wrap">
+    <div class="lobby-head">
+      <div class="logo">Fin de Mois</div>
+      <div class="code-box"><small>Code de la partie</small><b id="lobby-code"></b></div>
+    </div>
+    <div class="card share">
+      <p id="lobby-link" class="link"></p>
+      <button id="lobby-share" class="btn primary">🔗 Copier / partager le lien</button>
+    </div>
+    <div class="card">
+      <div class="sec-h"><b>Joueurs</b><small class="muted">6 max · les bots comptent</small></div>
+      <div id="lobby-players" class="lobby-players"></div>
+    </div>
+    <div id="lobby-ctl" class="card ctl"></div>
+    <div class="card">
+      <div class="sec-h"><b>💬 Chat</b></div>
+      <div id="lobby-chat" class="lobby-chat"></div>
+      <p class="hint">Le chat continue pendant la partie.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════ JEU ═══════════ -->
+<section id="game" class="screen" hidden data-mtab="me">
+  <header id="topbar" class="topbar">
+    <div class="logo">Fin de Mois<span class="ed">2026</span></div>
+    <div id="hotseat" class="hotseat" hidden></div>
+    <div class="tb-btns">
+      <button id="btn-share" class="btn tiny ghost" title="Partager le lien">🔗</button>
+      <button id="btn-rules" class="btn tiny" title="Toutes les règles">📖<span class="lbl-long">&nbsp;Règles</span></button>
+      <button id="btn-mute" class="btn tiny ghost" title="Son">🔊</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside class="side-left">
+      <div id="players" class="players"></div>
+      <div id="me" class="me"></div>
+    </aside>
+    <main class="center">
+      <div id="ticker" class="ticker"></div>
+      <div id="board-wrap" class="board-wrap">
+        <div id="board" class="board"></div>
+        <div id="dock" class="dock" hidden>
+          <div class="dock-h"><b id="dock-title"></b><span id="dock-rule"></span><button id="dock-min" class="btn tiny ghost" title="Réduire">▾</button></div>
+          <div id="dock-body" class="dock-body"></div>
+        </div>
+      </div>
+    </main>
+    <nav id="mtabs" class="mtabs">
+      <button data-tab="me" class="on">📱 Mon tel</button>
+      <button data-tab="feed">💬 Chat &amp; journal <span id="mtab-unread" class="unread" hidden></span></button>
+    </nav>
+    <aside class="side-right">
+      <div id="feed" class="feed">
+        <div id="feed-tabs" class="feed-tabs">
+          <button data-f="all" class="on">Tout</button><button data-f="chat">💬 Chat</button><button data-f="money">💶 Argent</button><button data-f="log">📜 Journal</button>
+        </div>
+        <div id="feed-list" class="feed-list" aria-live="polite"></div>
+        <form id="chat-form" class="chat-form"><input id="chat-input" placeholder="Écris un message…" autocomplete="off" enterkeyhint="send"><button class="btn small" type="submit">Envoyer</button></form>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<!-- ═══════════ OVERLAYS ═══════════ -->
+<div id="dice-overlay" class="ov dice-ov" aria-hidden="true"></div>
+<div id="card-overlay" class="ov card-ov"></div>
+<div id="payday-ov" class="ov payday-ov"></div>
+<div id="banner" class="ov banner-ov"></div>
+<div id="podium" class="ov podium-ov"></div>
+<div id="rules" class="ov rules-ov" role="dialog" aria-label="Règles">
+  <div class="rules-panel">
+    <div class="rules-h"><b>📖 Règles du jeu</b><button id="rules-close" class="btn tiny ghost" aria-label="Fermer">✕</button></div>
+    <div id="rules-nav" class="rules-nav"></div>
+    <div id="rules-body" class="rules-body"></div>
+  </div>
+</div>
+<div id="fx-layer" class="fx-layer" aria-hidden="true"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<noscript>Active JavaScript pour jouer.</noscript>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
