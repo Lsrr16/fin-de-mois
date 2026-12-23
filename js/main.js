@@ -88,6 +88,11 @@ function init() {
     if (!validCode(c)) { codeIn.focus(); codeIn.classList.add('err'); setTimeout(() => codeIn.classList.remove('err'), 800); return; }
     join(c);
   };
+  // Entrée dans le pseudo : rejoint si on est invité (lien), sinon crée la partie
+  nameIn.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return; e.preventDefault();
+    if ($('#home').classList.contains('invited')) $('#join-form').requestSubmit(); else $('#btn-create').click();
+  });
   codeIn.oninput = () => { codeIn.value = cleanCode(codeIn.value); };
   const last = localStorage.getItem('fdm26-lastroom');
   const ls = last && savedRoom(last);
