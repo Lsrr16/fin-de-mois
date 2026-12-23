@@ -101,7 +101,7 @@ export const RULES = {
     body: `<p>C’est ta fête ! <b>Chaque autre joueur</b> te donne <b>150 €</b> en cadeau, y compris ceux qui ont déjà fini la partie.</p>`,
   },
   caisse: {
-    title: '🗳️ Campagne électorale (Caisse électorale)',
+    title: '🗳️ Campagne électorale',
     body: `<p><b>Tout le monde</b> (sauf les joueurs qui ont fini) doit verser <b>150 €</b> dans la cagnotte.</p>`,
   },
   dimanche: {
