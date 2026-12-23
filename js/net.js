@@ -29,7 +29,15 @@ export function savedRoom(code) {
 }
 export function forgetRoom(code) { localStorage.removeItem(LS_ROOM(code)); }
 
-export const TURN_SEC = 90;
+export const TURN_SEC = 120;
+export const TURN_CHOICES = [0, 60, 90, 120, 180];
+/** Vitesse de partie, choisie par l'hôte : multiplicateur de toutes les durées d'animation. */
+export const PACES = { calm: { k: 1.5, label: '🐢 Tranquille' }, normal: { k: 1, label: '🙂 Normal' }, fast: { k: 0.55, label: '⚡ Rapide' } };
+const paceOf = (x) => (Object.hasOwn(PACES, x) ? x : 'normal');
+const TIMER_GRACE = 180000; // on attend au plus 3 min qu'un joueur ait fini de lire avant de lancer son chrono
+const BOT_GRACE = 90000;    // et 90 s avant qu'un bot joue si un écran reste à la traîne
+const AUCTION_QUIET = 8000; // un bot vendeur laisse ce délai après chaque offre avant d'adjuger
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MAX_MISSES = 3;
 /** Action « par défaut » quand le temps est écoulé : la plus prudente (on ne dépense rien d'optionnel). */
 export function defaultAction(state, pid) {
@@ -63,14 +71,17 @@ export class Room {
     this.chat = [];
     this.hostPid = null;
     this.seq = 0;
-    this.idle = () => Promise.resolve();  // hook : attendre la fin des animations de l'hôte
-    this.botDelay = 650;
-    this.botTimer = 0;
+    this.seqAt = 0;                // date de la dernière diffusion
+    this.timeScale = () => 1;      // hook : accélération des tests (FX.speed)
+    this.botDelay = 1800;          // réflexion d'un bot, une fois les écrans à jour
+    this.botRun = false;
+    this.pace = 'normal';
     // minuteur de tour (comme monopoly-game.io) : 0 = désactivé
-    this.turnSec = TURN_SEC; this.misses = {}; this.tTimer = 0; this.tDeadline = 0; this.tKey = ''; this.tPaused = false;
+    this.turnSec = TURN_SEC; this.misses = {}; this.tTimer = 0; this.tWait = 0; this.tDeadline = 0; this.tKey = ''; this.tPaused = false;
     if (saved) {
       this.state = saved.state; this.tokens = saved.tokens || {}; this.bots = saved.bots || [];
       this.chat = saved.chat || []; this.hostPid = saved.hostPid; this.auto = saved.auto || {};
+      this.pace = paceOf(saved.pace);
       if (typeof saved.turnSec === 'number') this.turnSec = saved.turnSec;
     } else {
       this.state = Engine.createGame({ months });
@@ -80,7 +91,7 @@ export class Room {
   save() {
     if (!this.persist) return;
     try {
-      localStorage.setItem(LS_ROOM(this.code), JSON.stringify({ v: PROTO, code: this.code, state: this.state, tokens: this.tokens, bots: this.bots, auto: this.auto, turnSec: this.turnSec, chat: this.chat.slice(-80), hostPid: this.hostPid, savedAt: Date.now() }));
+      localStorage.setItem(LS_ROOM(this.code), JSON.stringify({ v: PROTO, code: this.code, state: this.state, tokens: this.tokens, bots: this.bots, auto: this.auto, turnSec: this.turnSec, pace: this.pace, chat: this.chat.slice(-80), hostPid: this.hostPid, savedAt: Date.now() }));
       localStorage.setItem('fdm26-lastroom', this.code);
     } catch (e) { console.warn('sauvegarde impossible', e); }
   }
@@ -92,13 +103,13 @@ export class Room {
     return o;
   }
   meta() {
-    const timer = { sec: this.turnSec, paused: this.tPaused, left: this.tDeadline ? Math.max(0, this.tDeadline - Date.now()) : 0, key: this.tKey, misses: this.misses };
-    return { code: this.code, hostPid: this.hostPid, bots: this.bots, auto: this.auto, online: this.online(), local: this.local, timer };
+    const timer = { sec: this.turnSec, paused: this.tPaused, wait: !!this.tWait, left: this.tDeadline ? Math.max(0, this.tDeadline - Date.now()) : 0, key: this.tKey, misses: this.misses };
+    return { code: this.code, hostPid: this.hostPid, bots: this.bots, auto: this.auto, online: this.online(), local: this.local, pace: this.pace, timer };
   }
   send(link, msg) { try { link.send(msg); } catch (e) { console.warn(e); } }
   broadcast(events = []) {
+    this.seq++; this.seqAt = Date.now();
     this.armTimer();
-    this.seq++;
     const msg = { t: 'state', seq: this.seq, state: this.state, events, meta: this.meta() };
     for (const l of this.links) if (l.pid || l.trusted) this.send(l, msg);
     this.save();
@@ -144,6 +155,7 @@ export class Room {
       case 'hello': return this.hello(link, msg);
       case 'ping': return this.send(link, { t: 'pong', ts: msg.ts });
       case 'action': return this.onAction(link, msg.action);
+      case 'ready': if (Number.isInteger(msg.seq)) link.ready = Math.min(msg.seq, this.seq); return; // son écran est à jour
       case 'chat': return this.onChat(link, msg.text);
       case 'lobby': if (link.trusted) return this.onLobby(link, msg); return;
       case 'takeBack': // un joueur reprend la main après des tours manqués
@@ -204,9 +216,11 @@ export class Room {
       const res = Engine.startGame(s, () => this.rng());
       this.state = res.state; this.broadcast(res.events || []);
     } else if (msg.op === 'timer') {
-      if ('sec' in msg) this.turnSec = [0, 60, 90, 120].includes(msg.sec | 0) ? msg.sec | 0 : TURN_SEC;
+      if ('sec' in msg) this.turnSec = TURN_CHOICES.includes(msg.sec | 0) ? msg.sec | 0 : TURN_SEC;
       if ('paused' in msg) this.tPaused = !!msg.paused;
       this.tKey = ''; this.broadcast([]);
+    } else if (msg.op === 'pace') {
+      this.pace = paceOf(msg.pace); this.broadcastMeta(); this.save();
     } else if (msg.op === 'auto') {
       if (msg.on) this.auto[msg.pid] = true; else delete this.auto[msg.pid];
       this.broadcastMeta(); this.save(); this.scheduleBots();
@@ -219,16 +233,32 @@ export class Room {
     const auto = new Set(this.actors());
     return Engine.waitingFor(this.state).filter((pid) => !auto.has(pid));
   }
+  /** Tous les écrans (ou ceux des joueurs `pids`) ont-ils fini d'afficher la diffusion n° seq ? */
+  caughtUp(seq = this.seq, pids = null) {
+    for (const l of this.links) {
+      if (!l.pid || l.ready === undefined || (pids && !pids.includes(l.pid))) continue;
+      if (l.ready < seq) return false;
+    }
+    return true;
+  }
+  stopTimer() { clearTimeout(this.tTimer); clearInterval(this.tWait); this.tTimer = 0; this.tWait = 0; this.tDeadline = 0; }
+  // Le chrono ne part que lorsque les joueurs attendus ont fini de voir (et de lire) ce qui précède.
   armTimer() {
     const w = this.timedWaiting();
     const pd = this.state.pending;
     const key = w.length && pd ? `${pd.kind}:${w.join(',')}:${this.state.round}:${this.state.turn}:${(this.state.log || []).length}` : '';
-    if (!this.turnSec || this.tPaused || this.local || !key) { clearTimeout(this.tTimer); this.tTimer = 0; this.tDeadline = 0; this.tKey = key; return; }
-    if (key === this.tKey && this.tTimer) return; // même attente : on ne relance pas le chrono
+    if (!this.turnSec || this.tPaused || this.local || !key) { this.stopTimer(); this.tKey = key; return; }
+    if (key === this.tKey && (this.tTimer || this.tWait)) return; // même attente : on ne relance pas le chrono
+    this.stopTimer();
     this.tKey = key;
-    clearTimeout(this.tTimer);
-    this.tDeadline = Date.now() + this.turnSec * 1000;
-    this.tTimer = setTimeout(() => this.onTimeout(key), this.turnSec * 1000 + 300);
+    const seq = this.seq, t0 = Date.now();
+    this.tWait = setInterval(() => {
+      if (!this.caughtUp(seq, w) && Date.now() - t0 < TIMER_GRACE) return;
+      this.stopTimer();
+      this.tDeadline = Date.now() + this.turnSec * 1000;
+      this.tTimer = setTimeout(() => this.onTimeout(key), this.turnSec * 1000 + 300);
+      this.broadcastMeta();
+    }, 200);
   }
   onTimeout(key) {
     this.tTimer = 0; this.tDeadline = 0;
@@ -258,18 +288,34 @@ export class Room {
     return [...this.bots, ...Object.keys(this.auto).filter((p) => this.auto[p])];
   }
   scheduleBots() {
-    if (this.botTimer || this.state.phase !== 'playing' || !botFn) return;
-    const actors = this.actors(); if (!actors.length) return;
-    this.botTimer = setTimeout(async () => {
-      try { await this.idle(); } catch { }
-      this.botTimer = 0;
-      if (this.state.phase !== 'playing') return;
+    if (this.botRun || !botFn) return;
+    this.botRun = true;
+    this.runBots().catch((e) => { this.botRun = false; console.error('bots', e); });
+  }
+  async runBots() { // rend la main (botRun = false) de façon synchrone : aucune diffusion n'est manquée
+    const active = () => this.state.phase === 'playing' && this.actors().length > 0;
+    const k = () => PACES[this.pace].k * this.timeScale();
+    let quietSeq = -1, quietAt = 0;
+    while (active()) {
+      // 1. les écrans ont fini leurs animations  2. le bot « réfléchit »  3. rien n'a bougé entre-temps
+      const seq = this.seq;
+      if (!this.caughtUp() && Date.now() - this.seqAt < BOT_GRACE) { await sleep(50); continue; }
+      if (quietSeq !== seq) { quietSeq = seq; quietAt = Date.now(); }
+      await sleep(this.botDelay * k());
+      if (seq !== this.seq) continue;
+      if (!active()) break;
+      let played = false, again = false;
       for (const pid of this.actors()) {
         let a = null;
         try { a = botFn(this.state, pid, () => this.rng()); } catch (e) { console.error('bot', e); }
-        if (a) { a = { ...a, player: pid }; if (this.apply(a)) return; console.warn('bot refusé', a); }
+        if (!a) continue;
+        if (a.type === 'auctionClose' && Date.now() - quietAt < AUCTION_QUIET * k()) { again = true; continue; }
+        if (this.apply({ ...a, player: pid })) { played = true; break; }
+        console.warn('bot refusé', a);
       }
-    }, this.botDelay);
+      if (!played && !again) break; // rien à jouer : prochaine diffusion
+    }
+    this.botRun = false;
   }
 }
 
@@ -302,6 +348,7 @@ export class LocalSession extends Emitter {
   chat(text) { this.room.message(this.link, { t: 'chat', text }); }
   lobby(op, data = {}) { this.room.message(this.link, { t: 'lobby', op, ...data }); }
   takeBack() { this.room.message(this.link, { t: 'takeBack' }); }
+  ready(seq) { this.room.message(this.link, { t: 'ready', seq }); }
   shareUrl() { return location.href; }
 }
 
@@ -309,7 +356,7 @@ function handleIncoming(sess, msg) {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.t) {
     case 'welcome': sess.pid = msg.pid; sess.code = msg.code; sess.emit('welcome', msg); break;
-    case 'state': if (msg.seq <= (sess.lastSeq || 0) && !sess.isHost) return; sess.lastSeq = msg.seq; sess.emit('state', msg.state, msg.events || [], msg.meta || {}); break;
+    case 'state': if (msg.seq <= (sess.lastSeq || 0) && !sess.isHost) return; sess.lastSeq = msg.seq; sess.emit('state', msg.state, msg.events || [], msg.meta || {}, msg.seq); break;
     case 'meta': sess.emit('meta', msg.meta || {}); break;
     case 'chat': sess.emit('chat', msg.msg); break;
     case 'chatHistory': sess.emit('chatHistory', msg.msgs || []); break;
@@ -417,6 +464,7 @@ export class HostSession extends Emitter {
   chat(text) { this.room.message(this.link, { t: 'chat', text }); }
   lobby(op, data = {}) { this.room.message(this.link, { t: 'lobby', op, ...data }); }
   takeBack() { this.room.message(this.link, { t: 'takeBack' }); }
+  ready(seq) { this.room.message(this.link, { t: 'ready', seq }); }
   destroy() { this.destroyed = true; try { this.peer && this.peer.destroy(); } catch { } }
 }
 
@@ -508,5 +556,6 @@ export class ClientSession extends Emitter {
   chat(text) { this.sendRaw({ t: 'chat', text: String(text).slice(0, MAX_CHAT) }); }
   lobby() { }
   takeBack() { this.sendRaw({ t: 'takeBack' }); }
+  ready(seq) { if (this.conn && this.conn.open) this.conn.send({ t: 'ready', seq }); }
   destroy() { this.destroyed = true; clearInterval(this.ping); try { this.peer && this.peer.destroy(); } catch { } }
 }
