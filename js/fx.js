@@ -3,15 +3,36 @@
 
 const LS_MUTE = 'fdm26-muted';
 export const FX = {
-  speed: 1, // multiplicateur de durée (0.02 en test rapide)
+  speed: 1, // multiplicateur global (0.02 en test rapide)
+  pace: 1, // réglage de la partie : Tranquille 1.5 / Normal 1 / Rapide 0.55
+  backlog: false, // grosse file d'attente : on presse un peu le pas (jamais de flash)
   reduced: typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches,
   muted: localStorage.getItem(LS_MUTE) === '1',
 };
-export const T = (ms) => Math.max(0, Math.round(ms * FX.speed));
+const HIDDEN_RUSH = 0.05, BACKLOG_RUSH = 0.6;
+/** Rattrapage : fort seulement si l'onglet est caché (personne ne regarde). */
+const rush = () => (document.hidden ? HIDDEN_RUSH : FX.backlog ? BACKLOG_RUSH : 1);
+export const T = (ms) => Math.max(0, Math.round(ms * FX.speed * FX.pace * rush()));
 export const wait = (ms) => new Promise((r) => setTimeout(r, T(ms)));
 export function setSpeed(s) { FX.speed = s; }
-const fast = () => FX.speed < 0.2;
+const fast = () => FX.speed < 0.2 || document.hidden;
 const layer = () => document.getElementById('fx-layer');
+
+/** Attend `ms` ; un clic sur `el` passe la suite, avec une garde contre le double-tap. */
+export function holdFor(el, ms, guard = 600) {
+  return new Promise((resolve) => {
+    const t0 = performance.now();
+    const fin = () => { clearTimeout(t); if (el) el.removeEventListener('click', on); resolve(); };
+    const on = () => { if (performance.now() - t0 >= T(guard)) fin(); };
+    const t = setTimeout(fin, T(ms));
+    if (el) el.addEventListener('click', on);
+  });
+}
+/** Animation WAAPI attendue sans risque de blocage (les onglets cachés ne « finissent » pas leurs animations). */
+function run(el, frames, opts) {
+  const a = el.animate(frames, opts);
+  return Promise.race([a.finished.catch(() => {}), new Promise((res) => setTimeout(res, (opts.duration || 0) + 200))]);
+}
 
 /* ── format ── */
 const NF = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 });
@@ -55,7 +76,8 @@ function noise(t0, dur, { vol = 0.5, freq = 3000, q = 1 } = {}) {
   s.connect(f); f.connect(g); g.connect(master); s.start(t0);
 }
 export function sfx(name) {
-  if (FX.muted || fast()) return;
+  // onglet caché : seuls les sons qui préviennent (à toi, chat) passent
+  if (FX.muted || FX.speed < 0.2 || (document.hidden && name !== 'turn' && name !== 'chat')) return;
   const c = ac(); if (!c) return;
   const t = c.currentTime + 0.01;
   switch (name) {
@@ -92,7 +114,10 @@ export function pickVisible(...els) { return els.find(isVisible) || null; }
 export function moneyPop(anchor, delta, label = '') {
   const L = layer(); if (!L) return;
   let { x, y } = centerOf(anchor);
-  const mx = Math.min(130, innerWidth / 3); x = Math.max(mx, Math.min(innerWidth - mx, x)); y = Math.max(50, Math.min(innerHeight - 20, y));
+  const mx = Math.min(130, innerWidth / 3); x = Math.max(mx, Math.min(innerWidth - mx, x)); y = Math.max(130, Math.min(innerHeight - 20, y)); // assez bas pour ne pas sortir par le haut en montant
+  // plusieurs montants au même endroit : on les empile au lieu de les superposer
+  const live = [...L.querySelectorAll('.money-pop')].map((e) => ({ x: parseFloat(e.style.left), y: parseFloat(e.style.top) }));
+  for (let k = 0; k < 5 && live.some((o) => Math.abs(o.x - x) < 130 && Math.abs(o.y - y) < 58) && y + 62 < innerHeight - 20; k++) y += 62;
   const el = document.createElement('div');
   el.className = 'money-pop ' + (delta >= 0 ? 'gain' : 'loss') + (Math.abs(delta) >= 1000 ? ' big' : '');
   const a = document.createElement('b'); a.textContent = signed(delta); el.appendChild(a);
@@ -101,10 +126,10 @@ export function moneyPop(anchor, delta, label = '') {
   L.appendChild(el);
   const anim = el.animate([
     { transform: 'translate(-50%,-50%) scale(.4)', opacity: 0 },
-    { transform: 'translate(-50%,-90%) scale(1.15)', opacity: 1, offset: 0.15 },
-    { transform: 'translate(-50%,-120%) scale(1)', opacity: 1, offset: 0.75 },
+    { transform: 'translate(-50%,-90%) scale(1.15)', opacity: 1, offset: 0.1 },
+    { transform: 'translate(-50%,-110%) scale(1)', opacity: 1, offset: 0.85 },
     { transform: 'translate(-50%,-190%) scale(.9)', opacity: 0 },
-  ], { duration: Math.max(500, T(1700)), easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'both' });
+  ], { duration: Math.max(500, T(3000)), easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'both' });
   anim.onfinish = () => el.remove();
 }
 
@@ -126,14 +151,14 @@ export function flyCoins(fromEl, toEl, amount = 100) {
       { transform: `translate(${a.x + jx}px,${a.y + jy}px) scale(1) rotate(0deg)`, opacity: 1, offset: 0.1 },
       { transform: `translate(${mx}px,${my}px) scale(1.1) rotate(200deg)`, opacity: 1, offset: 0.55 },
       { transform: `translate(${b.x}px,${b.y}px) scale(.5) rotate(400deg)`, opacity: 0.2 },
-    ], { duration: T(750 + i * 45), delay: T(i * 55), easing: 'ease-in-out', fill: 'both' });
+    ], { duration: T(1100 + i * 50), delay: T(i * 70), easing: 'ease-in-out', fill: 'both' });
     anim.onfinish = () => el.remove();
   }
 }
 
 /* ── achat : la carte se fait tamponner puis file dans la poche du joueur ── */
 export async function buyStamp(emoji, title, toEl, { stamp = 'ACHETÉ !', color = '#16c784', price = '' } = {}) {
-  const L = layer(); if (!L) return;
+  const L = layer(); if (!L || fast()) return;
   const el = document.createElement('div'); el.className = 'buy-card';
   el.style.setProperty('--sc', color);
   const e = document.createElement('div'); e.className = 'bc-emoji'; e.textContent = emoji || '🛍️';
@@ -144,23 +169,37 @@ export async function buyStamp(emoji, title, toEl, { stamp = 'ACHETÉ !', color 
   const cx = innerWidth / 2, cy = innerHeight * 0.42;
   el.style.left = cx + 'px'; el.style.top = cy + 'px';
   sfx('flip');
-  await el.animate([{ transform: 'translate(-50%,-50%) scale(.3) rotate(-14deg)', opacity: 0 }, { transform: 'translate(-50%,-50%) scale(1.06) rotate(3deg)', opacity: 1, offset: .7 }, { transform: 'translate(-50%,-50%) scale(1) rotate(0)', opacity: 1 }], { duration: T(380), easing: 'cubic-bezier(.2,1.4,.4,1)', fill: 'both' }).finished.catch(() => {});
+  await run(el, [{ transform: 'translate(-50%,-50%) scale(.3) rotate(-14deg)', opacity: 0 }, { transform: 'translate(-50%,-50%) scale(1.06) rotate(3deg)', opacity: 1, offset: .7 }, { transform: 'translate(-50%,-50%) scale(1) rotate(0)', opacity: 1 }], { duration: T(380), easing: 'cubic-bezier(.2,1.4,.4,1)', fill: 'both' });
   st.classList.add('on'); sfx('cash');
-  await wait(650);
+  await holdFor(el, 2200);
   const b = centerOf(toEl);
-  await el.animate([{ transform: 'translate(-50%,-50%) scale(1)', opacity: 1, left: cx + 'px', top: cy + 'px' }, { transform: 'translate(-50%,-50%) scale(.12) rotate(20deg)', opacity: .3, left: b.x + 'px', top: b.y + 'px' }], { duration: T(520), easing: 'cubic-bezier(.6,0,.4,1)', fill: 'both' }).finished.catch(() => {});
+  await run(el, [{ transform: 'translate(-50%,-50%) scale(1)', opacity: 1, left: cx + 'px', top: cy + 'px' }, { transform: 'translate(-50%,-50%) scale(.12) rotate(20deg)', opacity: .3, left: b.x + 'px', top: b.y + 'px' }], { duration: T(600), easing: 'cubic-bezier(.6,0,.4,1)', fill: 'both' });
   el.remove();
 }
 
 /* ── « moment » d'arrivée sur une case spéciale ── */
-export async function cellMoment(emoji, title, sub = '', { color = '#ffd23f', hold = 900, sound = 'notif' } = {}) {
+export async function cellMoment(emoji, title, sub = '', { color = '#ffd23f', hold = 2200, sound = 'notif' } = {}) {
   const L = layer(); if (!L || fast()) return;
   const el = document.createElement('div'); el.className = 'cell-moment'; el.style.setProperty('--mc', color);
   for (const [c, t] of [['cm-e', emoji], ['cm-t', title], ['cm-s', sub]]) { if (!t) continue; const s = document.createElement('span'); s.className = c; s.textContent = t; el.appendChild(s); }
   L.appendChild(el); if (sound) sfx(sound);
-  await el.animate([{ transform: 'translate(-50%,-50%) scale(.2) rotate(-10deg)', opacity: 0 }, { transform: 'translate(-50%,-50%) scale(1.12) rotate(2deg)', opacity: 1, offset: .6 }, { transform: 'translate(-50%,-50%) scale(1) rotate(-1deg)', opacity: 1 }], { duration: T(340), easing: 'ease-out', fill: 'both' }).finished.catch(() => {});
-  await wait(hold);
-  await el.animate([{ opacity: 1 }, { transform: 'translate(-50%,-80%) scale(.9)', opacity: 0 }], { duration: T(220), fill: 'both' }).finished.catch(() => {});
+  await run(el, [{ transform: 'translate(-50%,-50%) scale(.2) rotate(-10deg)', opacity: 0 }, { transform: 'translate(-50%,-50%) scale(1.12) rotate(2deg)', opacity: 1, offset: .6 }, { transform: 'translate(-50%,-50%) scale(1) rotate(-1deg)', opacity: 1 }], { duration: T(340), easing: 'ease-out', fill: 'both' });
+  await holdFor(el, hold);
+  await run(el, [{ opacity: 1 }, { transform: 'translate(-50%,-80%) scale(.9)', opacity: 0 }], { duration: T(220), fill: 'both' });
+  el.remove();
+}
+
+/* ── bandeau de tour : « À toi de jouer ! » / « Au tour de X » ── */
+export async function turnBanner(title, sub = '', { color = '#ffd23f', mine = false, hold = 1300 } = {}) {
+  if (mine) sfx('turn');
+  const L = layer(); if (!L || fast()) return;
+  const el = document.createElement('div'); el.className = 'turn-banner' + (mine ? ' mine' : ''); el.style.setProperty('--pc', color);
+  const b = document.createElement('b'); b.textContent = title; el.appendChild(b);
+  if (sub) { const s = document.createElement('small'); s.textContent = sub; el.appendChild(s); }
+  L.appendChild(el);
+  await run(el, [{ transform: 'translate(-50%,-50%) scaleX(.3)', opacity: 0 }, { transform: 'translate(-50%,-50%) scaleX(1)', opacity: 1 }], { duration: T(180), easing: 'ease-out', fill: 'both' });
+  await holdFor(el, hold, 400);
+  await run(el, [{ opacity: 1 }, { opacity: 0 }], { duration: T(160), fill: 'both' });
   el.remove();
 }
 
@@ -217,7 +256,7 @@ export async function spinDie(wrap, value, ms = 950) {
   await wait(ms);
 }
 /** rolls: [{value, label?, color?}] */
-export async function diceOverlay(rolls, { title = '', winners = [], hold = 700, sub = '' } = {}) {
+export async function diceOverlay(rolls, { title = '', winners = [], hold = 1600, sub = '' } = {}) {
   const ov = document.getElementById('dice-overlay'); if (!ov) return;
   ov.replaceChildren();
   const box = document.createElement('div'); box.className = 'dice-box' + (rolls.length > 1 ? ' multi' : '');
@@ -237,14 +276,17 @@ export async function diceOverlay(rolls, { title = '', winners = [], hold = 700,
   await Promise.all(dice.map(({ d, r }, i) => wait(i * 70).then(() => spinDie(d, r.value))));
   winners.forEach((i) => dice[i] && dice[i].cell.classList.add('win'));
   if (sub) s.textContent = sub;
-  await wait(hold);
+  await holdFor(box, hold, 350);
   ov.classList.remove('show');
   await wait(180);
   ov.replaceChildren();
 }
 
 /* ── carte qui se retourne ── */
-export function flipCard(frontEl, { backLabel = 'FIN DE MOIS', kind = 'courrier', hold = 2400, onRule = null, ruleLabel = '📖 Lire la règle' } = {}) {
+export function flipCard(frontEl, { backLabel = 'FIN DE MOIS', kind = 'courrier', hold = 6000, mine = false, onRule = null, ruleLabel = '📖 Lire la règle' } = {}) {
+  // Lecture : `hold` est un temps réel. Ni le rattrapage ni la vitesse de partie ne le raccourcissent ;
+  // seuls le mode test (FX.speed) et, pour la carte d'un autre, un onglet caché le font.
+  const H = (ms) => Math.round(ms * FX.speed * (document.hidden && !mine ? HIDDEN_RUSH : 1));
   return new Promise((resolve) => {
     const ov = document.getElementById('card-overlay'); if (!ov) return resolve();
     ov.replaceChildren();
@@ -255,29 +297,32 @@ export function flipCard(frontEl, { backLabel = 'FIN DE MOIS', kind = 'courrier'
     const front = document.createElement('div'); front.className = 'flip-face flip-front';
     front.appendChild(frontEl);
     const bar = document.createElement('div'); bar.className = 'flip-bar';
-    let done = false, paused = false, timer = 0;
+    let done = false, timer = 0;
     if (onRule) {
       const rb = document.createElement('button'); rb.className = 'btn tiny ghost'; rb.textContent = ruleLabel;
-      rb.onclick = (e) => { e.stopPropagation(); paused = true; clearTimeout(timer); onRule(); };
+      rb.onclick = (e) => { e.stopPropagation(); clearTimeout(timer); timer = setTimeout(finish, H(45000)); prog.remove(); onRule(); };
       bar.appendChild(rb);
     }
-    const ok = document.createElement('button'); ok.className = 'btn tiny'; ok.textContent = 'OK';
+    const ok = document.createElement('button'); ok.className = mine ? 'btn primary flip-ok' : 'btn tiny'; ok.textContent = mine ? 'J’ai lu ✓' : 'Passer';
     bar.appendChild(ok); front.appendChild(bar);
+    const prog = document.createElement('div'); prog.className = 'flip-prog'; if (!mine) front.appendChild(prog);
+    const t0 = performance.now(); // anti double-tap : pas de fermeture tant que la carte se retourne
     inner.append(back, front); scene.appendChild(inner); ov.appendChild(scene);
     ov.classList.add('show');
     const finish = () => {
       if (done) return; done = true; clearTimeout(timer);
       scene.classList.add('leave');
-      setTimeout(() => { ov.classList.remove('show'); ov.replaceChildren(); resolve(); }, T(260));
+      setTimeout(() => { ov.classList.remove('show'); ov.replaceChildren(); resolve(); }, H(260));
     };
-    ok.onclick = (e) => { e.stopPropagation(); finish(); };
-    scene.onclick = () => finish();
-    const arm = () => { clearTimeout(timer); timer = setTimeout(() => { if (!paused) finish(); }, T(hold)); };
-    requestAnimationFrame(() => {
-      scene.classList.add('in');
-      setTimeout(() => { inner.classList.add('flipped'); sfx('flip'); }, FX.reduced ? 0 : T(240));
-      arm();
-    });
+    const close = () => { if (performance.now() - t0 > H(900)) finish(); };
+    ok.onclick = (e) => { e.stopPropagation(); close(); };
+    if (!mine) scene.onclick = close; // sa propre carte ne se ferme qu'avec le bouton
+    // pas de requestAnimationFrame : il ne se déclenche jamais dans un onglet caché
+    void scene.offsetWidth;
+    scene.classList.add('in');
+    setTimeout(() => { inner.classList.add('flipped'); sfx('flip'); }, FX.reduced ? 0 : H(240));
+    prog.style.animationDuration = H(hold) + 'ms'; prog.classList.add('run');
+    timer = setTimeout(finish, H(hold));
   });
 }
 
@@ -311,7 +356,7 @@ export function confetti(ms = 2600) {
 }
 
 /* ── gros bandeau ── */
-export async function banner(title, sub = '', { color = '#ffd23f', emoji = '🎉', hold = 1900, sound = 'fanfare', confettis = true } = {}) {
+export async function banner(title, sub = '', { color = '#ffd23f', emoji = '🎉', hold = 3200, sound = 'fanfare', confettis = true } = {}) {
   const ov = document.getElementById('banner'); if (!ov) return;
   ov.replaceChildren();
   const b = document.createElement('div'); b.className = 'banner-card'; b.style.setProperty('--bc', color);
@@ -322,7 +367,7 @@ export async function banner(title, sub = '', { color = '#ffd23f', emoji = '🎉
   ov.classList.add('show');
   if (sound) sfx(sound);
   if (confettis) confetti();
-  await new Promise((r) => { const t = setTimeout(r, T(hold)); ov.onclick = () => { clearTimeout(t); r(); }; });
+  await holdFor(ov, hold, 700);
   ov.classList.remove('show');
   await wait(220);
   ov.replaceChildren();
@@ -338,28 +383,27 @@ export function shake(el, s = 6) {
 }
 
 /* ── toasts ── */
-export function toast(text, { kind = 'info', color = null, ms = 3200, icon = '' } = {}) {
+export function toast(text, { kind = 'info', color = null, ms = 5000, icon = '' } = {}) {
   const box = document.getElementById('toasts'); if (!box) return;
   const t = document.createElement('div'); t.className = 'toast ' + kind;
   if (color) t.style.setProperty('--tc', color);
   if (icon) { const i = document.createElement('span'); i.className = 'toast-ic'; i.textContent = icon; t.appendChild(i); }
   const s = document.createElement('span'); s.textContent = text; t.appendChild(s);
   box.prepend(t);
-  const max = innerWidth < 600 ? 2 : 4;
+  const max = innerWidth < 600 ? 3 : 5;
   while (box.children.length > max) box.lastChild.remove();
-  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, Math.max(900, ms * Math.max(FX.speed, 0.3)));
+  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, Math.max(900, ms * Math.max(FX.speed, 0.3) * FX.pace));
 }
 
 /* ── saut de pion ── */
-export function hopTo(el, from, to, ms = 180, height = 22) {
+export function hopTo(el, from, to, ms = 300, height = 22) {
   if (FX.reduced || fast()) { el.style.transform = `translate(${to.x}px,${to.y}px)`; return Promise.resolve(); }
   const mid = { x: (from.x + to.x) / 2, y: Math.min(from.y, to.y) - height };
   el.style.transform = `translate(${to.x}px,${to.y}px)`;
-  const a = el.animate([
+  return run(el, [
     { transform: `translate(${from.x}px,${from.y}px) scale(1,1)` },
     { transform: `translate(${mid.x}px,${mid.y}px) scale(.92,1.1)`, offset: 0.5 },
     { transform: `translate(${to.x}px,${to.y}px) scale(1.15,.85)`, offset: 0.88 },
     { transform: `translate(${to.x}px,${to.y}px) scale(1,1)` },
   ], { duration: T(ms), easing: 'ease-in-out' });
-  return new Promise((r) => { a.onfinish = r; a.oncancel = r; });
 }
