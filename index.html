@@ -87,6 +87,7 @@
     <div class="tb-btns">
       <button id="btn-share" class="btn tiny ghost" title="Partager le lien">🔗</button>
       <button id="btn-rules" class="btn tiny" title="Toutes les règles">📖<span class="lbl-long">&nbsp;Règles</span></button>
+      <button id="btn-pace" class="btn tiny ghost" hidden>🙂</button>
       <button id="btn-mute" class="btn tiny ghost" title="Son">🔊</button>
     </div>
   </header>
@@ -97,10 +98,11 @@
     </aside>
     <main class="center">
       <div class="ticker-row"><div id="ticker" class="ticker"></div><div id="ttimer" class="ttimer" hidden title="Temps restant pour jouer"><i class="tt-bar"></i><span class="tt-s"></span></div><button id="btn-pause" class="btn tiny ghost tt-pause" hidden title="Mettre le chrono en pause (hôte)">⏸</button></div>
+      <div id="lastmove-row" class="lastmove-row"><button id="lastmove" class="lastmove" title="Voir les derniers coups"></button><div id="lastmove-list" class="lastmove-list" hidden></div></div>
       <div id="board-wrap" class="board-wrap">
         <div id="board" class="board"></div>
         <div id="dock" class="dock" hidden>
-          <div class="dock-h"><b id="dock-title"></b><span id="dock-rule"></span><button id="dock-min" class="btn tiny ghost" title="Réduire">▾</button></div>
+          <div class="dock-h"><span class="dock-t"><b id="dock-title"></b><small id="dock-cash"></small></span><span id="dock-rule"></span><button id="dock-min" class="btn tiny ghost" title="Réduire">▾</button></div>
           <div id="dock-body" class="dock-body"></div>
         </div>
       </div>
