@@ -73,6 +73,7 @@
     <div class="card">
       <div class="sec-h"><b>💬 Chat</b></div>
       <div id="lobby-chat" class="lobby-chat"></div>
+      <form id="lobby-chat-form" class="chat-form lobby-chat-form"><input id="lobby-chat-input" placeholder="Dis bonjour en attendant…" autocomplete="off" enterkeyhint="send"><button class="btn small" type="submit">Envoyer</button></form>
       <p class="hint">Le chat continue pendant la partie.</p>
     </div>
   </div>
@@ -95,7 +96,7 @@
       <div id="me" class="me"></div>
     </aside>
     <main class="center">
-      <div id="ticker" class="ticker"></div>
+      <div class="ticker-row"><div id="ticker" class="ticker"></div><div id="ttimer" class="ttimer" hidden title="Temps restant pour jouer"><i class="tt-bar"></i><span class="tt-s"></span></div><button id="btn-pause" class="btn tiny ghost tt-pause" hidden title="Mettre le chrono en pause (hôte)">⏸</button></div>
       <div id="board-wrap" class="board-wrap">
         <div id="board" class="board"></div>
         <div id="dock" class="dock" hidden>
