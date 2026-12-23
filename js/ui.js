@@ -1,9 +1,10 @@
 // Fin de Mois — interface (agent UI) : plateau, panneaux, décisions, chat, file d'animations.
 import { BOARD, DAYS, dayName, RULES_CONST as R, PAYDAY_POS } from './data.js';
+import { cellArt } from './art.js';
 import { legal, cardById, billsPreview, capitalOf, waitingFor } from './engine.js';
 import { RULES, RULES_ORDER, QUICK } from './rules.js';
 import * as fx from './fx.js';
-import { MAX_CHAT } from './net.js';
+import { MAX_CHAT, PACES, TURN_CHOICES, TURN_SEC } from './net.js';
 
 const { euro, signed } = fx;
 const $ = (s, r = document) => r.querySelector(s);
@@ -48,12 +49,13 @@ const TYPE_RULE = { depart: 'tour', notifs: 'notifs', acquisition: 'acquisition'
 const PENDING_RULE = { roll: 'tour', acquisition: 'acquisition', insurance: 'assurance', sell: 'vendez', lottery: 'loterie', payday: 'paye', auction: 'encheres' };
 const KIND_RULE = { post: 'notifs', facture: 'factures', medecin: 'factures', garage: 'factures', vacances: 'factures', assurance_sante: 'assurance', assurance_auto: 'assurance', besoin: 'besoin' };
 const KIND_LABEL = { post: 'Post', facture: 'Facture', medecin: 'Honoraires médicaux', garage: 'Garagiste', vacances: 'Vacances', assurance_sante: 'Assurance santé', assurance_auto: 'Assurance auto', besoin: "Besoin d'argent ?" };
+const LOAN_COST = R.LOAN_TRANCHE * R.LOAN_INTEREST;
 const BILL_KINDS = new Set(['facture', 'medecin', 'garage', 'vacances']);
 
 /* ═════════════════════ état UI ═════════════════════ */
 const U = {
   sess: null, state: null, meta: {}, me: null,
-  queue: [], busy: false, idleWaiters: [],
+  queue: [], busy: false, moves: [], dockAt: -1e9, actAt: -1e9,
   view: null, chat: [], feedFilter: 'all', unread: 0, mtab: 'me',
   dockMin: false, boardBuilt: false, logSeen: 0, hotseatAuto: true, lastMoney: [],
   onLeave: null, gameOverShown: false, ruleOpen: null,
@@ -68,24 +70,35 @@ const isBot = (id) => (U.meta.bots || []).includes(id);
 const isAuto = (id) => !!(U.meta.auto || {})[id];
 const isLocal = () => !!(U.sess && U.sess.local);
 
-export function whenIdle() {
-  if (!U.busy && !U.queue.length) return Promise.resolve();
-  return new Promise((r) => U.idleWaiters.push(r));
-}
+/** Ce joueur est-il tenu par la personne devant CET écran ? (en local : tout joueur humain) */
+const isMine = (pid) => !isAuto(pid) && (isLocal() ? !isBot(pid) : pid === U.me);
 
 /* ═════════════════════ branchement session ═════════════════════ */
 export function attach(sess, { onLeave } = {}) {
   U.sess = sess; U.onLeave = onLeave;
-  if (sess.room) sess.room.idle = whenIdle;
+  if (sess.room) sess.room.timeScale = () => fx.FX.speed;
   sess.on('welcome', (m) => { if (!U.me || !isLocal()) U.me = m.pid; });
-  sess.on('state', (state, events, meta) => { setTimer(meta && meta.timer); U.queue.push({ state, events, meta }); pump(); });
-  sess.on('meta', (meta) => { setTimer(meta && meta.timer); U.meta = meta; if (U.state) { if (U.state.phase === 'lobby') renderLobby(); else renderPlayers(); } });
+  sess.on('state', (state, events, meta, seq) => { setTimer(meta && meta.timer); setPace(meta && meta.pace); U.queue.push({ state, events, meta, seq }); fx.FX.backlog = U.queue.length >= BACKLOG; pump(); });
+  sess.on('meta', (meta) => { setTimer(meta && meta.timer); setPace(meta && meta.pace); U.meta = meta; if (U.state) { if (U.state.phase === 'lobby') renderLobby(); else renderPlayers(); } });
   sess.on('chat', (m) => { addChat(m); });
   sess.on('chatHistory', (msgs) => { U.chat = []; $('#feed-list') && $$('#feed-list .chat').forEach((e) => e.remove()); msgs.forEach((m) => addChat(m, true)); });
   sess.on('error', (t) => { fx.toast(t, { kind: 'error', icon: '⛔' }); fx.sfx('fail'); });
   sess.on('reject', (reason) => fatal(reason));
   sess.on('status', (st, extra) => connStatus(st, extra));
   initChrome();
+}
+
+const BACKLOG = 4; // à partir de 4 actions en attente, on presse le pas (×0,6)
+function setPace(id) {
+  if (!PACES[id]) return;
+  U.pace = id; fx.FX.pace = PACES[id].k;
+  const b = $('#btn-pace'); if (!b) return;
+  const ids = Object.keys(PACES), next = ids[(ids.indexOf(id) + 1) % ids.length];
+  b.hidden = !(U.sess && U.sess.isHost);
+  b.textContent = PACES[id].label.split(' ')[0];
+  b.title = `Vitesse du jeu : ${PACES[id].label.replace(/^\S+ /, '')} (cliquer pour changer, pour tout le monde)`;
+  b.setAttribute('aria-label', b.title);
+  b.onclick = () => { U.sess.lobby('pace', { pace: next }); fx.toast(`Vitesse du jeu : ${PACES[next].label}`); };
 }
 
 function fatal(reason) {
@@ -136,6 +149,20 @@ function initChrome() {
   const lf = $('#lobby-chat-form'), li = $('#lobby-chat-input');
   if (lf) { li.maxLength = MAX_CHAT; lf.onsubmit = (e) => { e.preventDefault(); const t = li.value.trim(); if (!t) return; U.sess.chat(t.slice(0, MAX_CHAT)); li.value = ''; }; }
   $('#btn-share').onclick = () => shareLink();
+  $('#lastmove').onclick = () => { U.movesOpen = !U.movesOpen; renderMoves(); };
+  addEventListener('click', (e) => { if (U.movesOpen && !e.target.closest('#lastmove-row')) { U.movesOpen = false; renderMoves(); } });
+  // double-tap : ni la décision qui vient d'apparaître sous le doigt, ni ce qui se trouve derrière
+  // le panneau qui vient de se fermer (banque, règles, cases…) ne doivent partir par erreur
+  addEventListener('click', (e) => {
+    const now = performance.now(), k = Math.min(1, fx.FX.speed);
+    const inDock = e.target.closest('#dock-body');
+    const block = inDock ? $('#dock').classList.contains('waiting') || now - U.dockAt < 450 * k || now - U.actAt < 600 * k
+      : now - U.actAt < 900 * k && e.target.closest('#me, #hotseat, #mtabs, .cell, .rule-btn, #lastmove-row');
+    if (block) { e.stopPropagation(); e.preventDefault(); return; }
+    const b = inDock && e.target.closest('button');
+    if (b && !b.classList.contains('rule-btn')) U.actAt = now;
+  }, true);
+  new ResizeObserver(() => dockSpace()).observe($('#dock'));
   $('#dock-min').onclick = () => { U.dockMin = !U.dockMin; renderDock(); };
   new ResizeObserver(() => layoutPawns()).observe($('#board'));
   addEventListener('resize', () => layoutPawns());
@@ -162,7 +189,7 @@ export async function shareLink() {
 // L'hôte envoie le temps restant (ms) : on le convertit en échéance locale (horloges différentes).
 function setTimer(t) {
   if (!t) return;
-  U.timer = { sec: t.sec || 0, paused: !!t.paused, key: t.key, deadline: t.left > 0 ? Date.now() + t.left : 0 };
+  U.timer = { sec: t.sec || 0, paused: !!t.paused, wait: !!t.wait, key: t.key, deadline: t.left > 0 ? Date.now() + t.left : 0 };
   if (!U.timerIv) U.timerIv = setInterval(tickTimer, 250);
   tickTimer();
 }
@@ -177,9 +204,10 @@ function tickTimer() {
     pb.title = t && t.paused ? 'Relancer le chrono des tours' : 'Mettre le chrono des tours en pause';
     pb.onclick = () => U.sess.lobby('timer', { paused: !(U.timer && U.timer.paused) });
   }
-  if (!t || !st || st.phase !== 'playing' || (!t.deadline && !t.paused) || U.busy) { box.hidden = true; return; }
+  if (!t || !st || st.phase !== 'playing' || (!t.deadline && !t.paused && !t.wait) || U.busy) { box.hidden = true; return; }
   box.hidden = false;
   if (t.paused) { box.className = 'ttimer paused'; box.style.setProperty('--p', 1); box.querySelector('.tt-s').textContent = '⏸ pause'; return; }
+  if (t.wait) { box.className = 'ttimer paused'; box.style.setProperty('--p', 1); box.querySelector('.tt-s').textContent = '📖 lecture…'; return; } // le chrono partira quand le joueur aura fini de lire
   const left = Math.max(0, t.deadline - Date.now());
   const s = Math.ceil(left / 1000);
   const mine = waitingFor(st).includes(U.me);
@@ -212,23 +240,22 @@ const ruleBtn = (id, label = '📖 Règle') => h('button', { class: 'btn tiny gh
 /* ═════════════════════ file d'animations ═════════════════════ */
 async function pump() {
   if (U.busy) return;
+  let seq = 0;
   U.busy = true;
   document.body.classList.add('animating');
   try {
     while (U.queue.length) {
       const job = U.queue.shift();
-      // retard important (onglet en arrière-plan…) : on accélère
-      const hurry = U.queue.length >= 3 || document.hidden;
-      const saved = fx.FX.speed;
-      if (hurry) fx.setSpeed(Math.min(saved, 0.05));
+      seq = job.seq ?? seq;
+      // le rattrapage (onglet caché ou grosse file) est géré par fx.T()
+      fx.FX.backlog = U.queue.length >= BACKLOG;
       try { await play(job); } catch (e) { console.error('anim', e); }
-      fx.setSpeed(saved);
     }
   } finally {
-    U.busy = false;
+    U.busy = false; fx.FX.backlog = false;
     document.body.classList.remove('animating');
     renderAll();
-    const w = U.idleWaiters.splice(0); w.forEach((r) => r());
+    if (seq && U.sess.ready) U.sess.ready(seq); // « mon écran est à jour » : bots et chrono peuvent partir
   }
 }
 
@@ -268,7 +295,7 @@ async function play({ state, events, meta }) {
   if (events.length) { $('#dock').classList.add('waiting'); }
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
-    try { await animate(e, state, events, i); } catch (err) { console.error('event', e, err); }
+    try { noteMove(e, i); await animate(e, state, events, i); } catch (err) { console.error('event', e, err); }
   }
   U.view = initView(state);
 }
@@ -287,30 +314,33 @@ async function animate(e, st, all, idx) {
     case 'log': return addFeed({ kind: 'log', text: e.text });
     case 'turn': {
       renderPlayers();
-      setTicker(`Au tour de ${nameOf(e.p)}`, colorOf(e.p));
-      if (isMe(e.p) || (isLocal() && !isBot(e.p) && !isAuto(e.p))) { fx.sfx('turn'); if (isMe(e.p) || isLocal()) fx.toast(isLocal() ? `À ${nameOf(e.p)} de jouer !` : 'À toi de jouer !', { icon: '👉', color: colorOf(e.p) }); }
-      return fx.wait(250);
+      setTicker(e.p === U.me ? 'À toi de jouer !' : `Au tour de ${nameOf(e.p)}`, colorOf(e.p));
+      const mine = isMine(e.p);
+      const several = isLocal() && humans().length > 1; // plusieurs joueurs sur le même écran : on nomme
+      const title = !mine ? `Au tour de ${nameOf(e.p)}` : several ? `À ${nameOf(e.p)} de jouer !` : 'À toi de jouer !';
+      return fx.turnBanner(title, mine ? 'Lance le dé 🎲' : isBot(e.p) ? '🤖 il joue tout seul, regarde' : '', { color: colorOf(e.p), mine });
     }
     case 'roll': {
       if (e.why === 'commission' || e.why === 'lottery') return;
       const title = e.why === 'besoin' ? `${nameOf(e.p)} tente « Besoin d'argent ? »` : `${nameOf(e.p)} lance le dé`;
-      const sub = e.why === 'besoin' ? (e.value >= 5 ? '5 ou 6 : la banque paie ×10 !' : 'Raté… la mise part dans la cagnotte') : (e.value === 6 ? '6 ! La cagnotte est pour toi 💰' : `Avance de ${e.value}`);
-      return fx.diceOverlay([{ value: e.value, color: colorOf(e.p) }], { title, sub, hold: 550 });
+      const sub = e.why === 'besoin' ? (e.value >= 5 ? '5 ou 6 : la banque paie ×10 !' : 'Raté… la mise part dans la cagnotte') : (e.value === 6 ? `6 !${all[idx + 1] && all[idx + 1].from === 'cagnotte' ? ' La cagnotte est raflée 💰' : ' Avance de 6'}` : `Avance de ${e.value}`);
+      setTicker(title, colorOf(e.p));
+      return fx.diceOverlay([{ value: e.value, color: colorOf(e.p) }], { title, sub });
     }
-    case 'move': { await movePawn(e.p, e.steps || [e.to], !!e.back, e.from); return landMoment(e, all, idx); }
+    case 'move': { setTicker(e.back ? `${nameOf(e.p)} recule d’une case` : all[0] && all[0].t === 'roll' && all[0].p === e.p ? `${nameOf(e.p)} a fait ${all[0].value}` : `${nameOf(e.p)} avance`, colorOf(e.p)); await movePawn(e.p, e.steps || [e.to], !!e.back, e.from); return landMoment(e, all, idx); }
     case 'money': return moneyFx(e, all, idx);
     case 'jackpot': fx.flyCoins(cagEl(), chipOf(e.p), e.amount);
       return fx.banner('CAGNOTTE RAFLÉE !', `${nameOf(e.p)} empoche ${euro(e.amount)}`, { emoji: '💰', color: '#ffd23f' });
-    case 'card': return cardFx(e);
-    case 'loan': fx.toast(`${nameOf(e.p)} emprunte ${euro(e.tranches * R.LOAN_TRANCHE)}${e.auto ? ' (prêt automatique)' : ''}`, { icon: '🏦', kind: 'warn' }); return;
-    case 'repay': fx.toast(`${nameOf(e.p)} rembourse ${e.tranches} tranche${e.tranches > 1 ? 's' : ''} de prêt`, { icon: '✅', kind: 'ok' }); return;
+    case 'card': return cardFx(e, idx);
+    case 'loan': fx.toast(`${nameOf(e.p)} emprunte ${euro(e.tranches * R.LOAN_TRANCHE)}${e.auto ? ' (prêt automatique, pas assez de cash)' : ''}`, { icon: '🏦', kind: 'warn' }); return fx.wait(600);
+    case 'repay': fx.toast(`${nameOf(e.p)} rembourse ${e.tranches} tranche${e.tranches > 1 ? 's' : ''} de prêt`, { icon: '✅', kind: 'ok' }); return fx.wait(600);
     case 'savings': {
       U.view.cash[e.p] -= e.delta; U.view.savings[e.p] += e.delta;
       setPlayerCounters(e.p);
       fx.moneyPop(chipOf(e.p), -e.delta, e.delta > 0 ? '🐷 vers l’épargne' : '🐷 retrait épargne');
       fx.sfx('coin');
       addFeed({ kind: 'money', pid: e.p, delta: -e.delta, text: e.delta > 0 ? 'Dépôt sur le livret' : 'Retrait du livret' });
-      return fx.wait(450);
+      return fx.wait(1200);
     }
     case 'payday': return paydayFx(e);
     case 'commission': {
@@ -322,35 +352,35 @@ async function animate(e, st, all, idx) {
         await fx.diceOverlay(rs.map((r) => ({ value: r.value, label: nameOf(r.p), color: colorOf(r.p) })), {
           title: k > 1 ? `Égalité ! On relance (manche ${k})` : `Commission de ${euro(e.amount)} : tout le monde lance !`,
           winners: last ? rs.map((r, i) => (r.p === e.winner ? i : -1)).filter((i) => i >= 0) : [],
-          sub: last ? `${nameOf(e.winner)} touche la commission` : 'Égalité au plus haut score…', hold: last ? 1000 : 600,
+          sub: last ? `${nameOf(e.winner)} touche la commission` : 'Égalité au plus haut score…', hold: last ? 2600 : 1600,
         });
       }
       return;
     }
     case 'lottery': {
-      if (e.cancelled) { fx.toast('Personne ne joue au loto : la banque reprend ses 1 000 €', { icon: '🎟️' }); return fx.wait(300); }
+      if (e.cancelled) { fx.toast('Personne ne joue au loto : la banque reprend ses 1 000 €', { icon: '🎟️' }); return fx.wait(1800); }
       const owner = {}; for (const [pid, n] of Object.entries(e.entries || {})) owner[n] = pid;
       for (let i = 0; i < e.rolls.length; i++) {
         const v = e.rolls[i]; const last = i === e.rolls.length - 1;
         await fx.diceOverlay([{ value: v, color: owner[v] ? colorOf(owner[v]) : '#fff' }], {
-          title: i ? 'Loto du groupe — on relance' : 'Loto du groupe 🎟️', sub: owner[v] ? `Le ${v} : ${nameOf(owner[v])} !` : `Le ${v} : personne… on relance`, hold: last ? 600 : 350,
+          title: i ? 'Loto du groupe — on relance' : 'Loto du groupe 🎟️', sub: owner[v] ? `Le ${v} : ${nameOf(owner[v])} !` : `Le ${v} : personne… on relance`, hold: last ? 2200 : i < 2 ? 1500 : 900, // au-delà de 2 relances on abrège
           winners: last ? [0] : [],
         });
       }
       return fx.banner('LOTO GAGNÉ !', `${nameOf(e.winner)} rafle ${euro(e.amount)}`, { emoji: '🎟️', color: '#16c784' });
     }
-    case 'finished': fx.toast(`${nameOf(e.p)} a terminé ses ${U.state.months} mois`, { icon: '🏁' }); markFinished(e.p); return fx.wait(250);
+    case 'finished': fx.toast(`${nameOf(e.p)} a terminé ses ${U.state.months} mois`, { icon: '🏁' }); markFinished(e.p); return fx.wait(1200);
     case 'gameOver': return fx.wait(300);
     case 'auction': {
       const c = card(e.info || e.card);
-      if (!e.best) { fx.toast(`${nameOf(e.seller)} met « ${c.title} » aux enchères`, { icon: '🔨' }); fx.sfx('notif'); }
-      else { fx.toast(`${nameOf(e.best.player)} offre ${euro(e.best.amount)}`, { icon: '🔨', color: colorOf(e.best.player) }); fx.sfx('tick'); }
-      return fx.wait(150);
+      if (!e.best) return fx.cellMoment('🔨', 'Enchères !', `${nameOf(e.seller)} vend « ${c.title} » (${c.value != null ? 'valeur ' + euro(c.value) : 'prime ' + euro(c.amount)}). Départ : 50 €`, { color: '#ff7a1a' });
+      fx.toast(`${nameOf(e.best.player)} offre ${euro(e.best.amount)}`, { icon: '🔨', color: colorOf(e.best.player) }); fx.sfx('tick');
+      return fx.wait(1000);
     }
     case 'auctionEnd': {
       const c = card(e.card);
-      if (e.winner) return fx.banner('ADJUGÉ !', `« ${c.title} » part chez ${nameOf(e.winner)} pour ${euro(e.amount)}`, { emoji: '🔨', color: '#ff7a1a', confettis: false, hold: 1400 });
-      fx.toast(`Pas d'acheteur pour « ${c.title} »`, { icon: '🔨' }); return;
+      if (e.winner) return fx.banner('ADJUGÉ !', `« ${c.title} » part chez ${nameOf(e.winner)} pour ${euro(e.amount)}`, { emoji: '🔨', color: '#ff7a1a', confettis: false, hold: 3000 });
+      fx.toast(`Pas d'acheteur pour « ${c.title} »`, { icon: '🔨' }); return fx.wait(1500);
     }
     case 'reshuffle': fx.toast('Pioche vide : on remélange le talon', { icon: '🔀' }); return;
     default: return;
@@ -383,22 +413,34 @@ async function moneyFx(e, all, idx) {
     const src = e.delta > 0 && otherP(e.from) ? ` ← ${nameOf(e.from)}` : e.delta > 0 && e.from === 'cagnotte' ? ' ← cagnotte' : '';
     const dst = e.to === 'cagnotte' ? ' → cagnotte' : '';
     addFeed({ kind: 'money', pid, delta: e.delta, text: (e.reason || '') + src + dst });
-    fx.toast(`${nameOf(pid)} ${signed(e.delta)} · ${e.reason || ''}`, { kind: e.delta >= 0 ? 'gain' : 'loss', color: colorOf(pid), ms: 2600 });
+    // même motif pour plusieurs joueurs (anniversaire, campagne, mise de départ) : un seul message
+    const same = all.filter((x) => x.t === 'money' && x.reason === e.reason && Math.sign(x.delta) === Math.sign(e.delta));
+    if (same.length < 2) fx.toast(`${nameOf(pid)} ${signed(e.delta)} · ${e.reason || ''}`, { kind: e.delta >= 0 ? 'gain' : 'loss', color: colorOf(pid) });
+    else if (same[0] === e) {
+      const sum = same.reduce((a, x) => a + x.delta, 0), one = same.every((x) => x.p === pid);
+      fx.toast(one ? `${nameOf(pid)} ${signed(sum)} · ${e.reason}` : `${e.reason} : ${signed(e.delta)} chacun`, { kind: e.delta >= 0 ? 'gain' : 'loss', color: one ? colorOf(pid) : null });
+    }
   }
   // rafale (ex. anniversaire, mise de départ) : on enchaîne plus vite
   const next = all[idx + 1];
-  return fx.wait(next && next.t === 'money' ? 320 : 520);
+  return fx.wait(next && next.t === 'money' ? 800 : 1400);
 }
 
-async function cardFx(e) {
+/** Temps de lecture d'une carte : 7 à 12 s selon la longueur du texte. */
+const readMs = (c) => Math.min(12000, Math.max(7000, 3500 + 55 * ((c.title || '') + (c.text || '')).length));
+
+async function cardFx(e, idx = -1) {
   const c = card(e.info || e.card); if (!c) return;
   const who = nameOf(e.p);
   if (e.action === 'draw') {
     fx.sfx(e.deck === 'courrier' ? 'notif' : 'flip');
     const ruleId = e.deck === 'courrier' ? (KIND_RULE[c.kind] || 'notifs') : e.deck === 'evenement' ? 'news' : 'acquisition';
-    const hold = e.p === U.me ? 2600 : 1900;
-    await fx.flipCard(cardFace(c, e.deck, who), { kind: e.deck, hold, onRule: () => openRule(ruleId), backLabel: e.deck === 'courrier' ? '📱 NOTIF' : e.deck === 'evenement' ? '📣 BREAKING' : '🛍️ BON PLAN' });
-    return;
+    // Ma carte reste jusqu'à « J'ai lu » (45 s max) ; celle des autres, le temps de la lire (4 s mini).
+    const mine = isMine(e.p);
+    const k = Math.min(1.5, fx.FX.pace * (fx.FX.backlog ? 0.6 : 1));
+    const hold = mine ? 45000 : Math.max(4000, readMs(c) * k);
+    setTicker(`${who} lit ${e.deck === 'courrier' ? 'une notif' : e.deck === 'evenement' ? 'une breaking news' : 'un bon plan'}`, colorOf(e.p));
+    return fx.flipCard(cardFace(c, e.deck, who, mine), { kind: e.deck, hold, mine, onRule: () => openRule(ruleId), backLabel: e.deck === 'courrier' ? '📱 NOTIF' : e.deck === 'evenement' ? '📣 BREAKING' : '🛍️ BON PLAN' });
   }
   const msg = {
     keep: c.kind && c.kind.startsWith('assurance') ? `${who} garde « ${c.title} » (assuré·e pour toute la partie)` : null,
@@ -409,7 +451,7 @@ async function cardFx(e) {
   }[e.action];
   if (e.action === 'sell') {
     const gain = (c.value || 0) - (c.cost || 0);
-    return fx.banner('VENTE JUTEUSE !', `${who} revend « ${c.title} » ${euro(c.value)} (acheté ${euro(c.cost)})`, { emoji: c.emoji || '🤑', color: '#ff7a1a', confettis: gain >= 500, hold: 1500 });
+    return fx.banner('VENTE JUTEUSE !', `${who} revend « ${c.title} » ${euro(c.value)} (acheté ${euro(c.cost)})`, { emoji: c.emoji || '🤑', color: '#ff7a1a', confettis: gain >= 500 });
   }
   if (e.action === 'buy') {
     fx.toast(msg, { icon: c.emoji || '🛍️', color: colorOf(e.p) });
@@ -423,12 +465,16 @@ async function cardFx(e) {
     fx.toast(msg, { icon: c.emoji || '🔨', color: colorOf(e.p) });
     return fx.buyStamp(c.emoji || '🔨', c.title, e.action === 'bank' ? bankEl() : chipOf(e.p), { stamp: e.action === 'bank' ? 'VENDU ½' : 'ADJUGÉ', color: '#ff7a1a', price: who });
   }
-  if (msg) { fx.toast(msg, { icon: c.emoji || '🃏', color: colorOf(e.p) }); return fx.wait(200); }
-  if (e.action === 'discard' && e.deck === 'acquisition' && U.state && U.state.pending && U.state.pending.kind === 'acquisition') fx.toast(`${who} laisse passer « ${c.title} »`, { icon: '🙅' });
+  if (msg) { fx.toast(msg, { icon: c.emoji || '🃏', color: colorOf(e.p) }); return fx.wait(800); }
+  // refus (1er évènement de l'action) ; les autres « discard » sont du ménage de fin de mois
+  if (e.action === 'discard' && idx === 0 && (e.deck === 'acquisition' || (c.kind || '').startsWith('assurance'))) {
+    fx.toast(`${who} ${e.deck === 'acquisition' ? 'laisse passer' : 'refuse'} « ${c.title} »`, { icon: '🙅', color: colorOf(e.p) });
+    return fx.wait(900);
+  }
 }
 
 /** Rendu d'une carte (courrier = notif téléphone ; news ; bon plan). */
-export function cardFace(c, deck, who = '') {
+export function cardFace(c, deck, who = '', mine = true) {
   if (deck === 'courrier' || (c.kind && KIND_LABEL[c.kind] && deck !== 'evenement' && deck !== 'acquisition')) {
     const amt = BILL_KINDS.has(c.kind) ? h('div', { class: 'cf-amt loss', text: `À payer au Jour de paye : ${euro(c.amount)}` })
       : c.kind && c.kind.startsWith('assurance') ? h('div', { class: 'cf-amt', text: `Prime : ${euro(c.amount)} (payée tout de suite si tu la gardes)` })
@@ -449,7 +495,7 @@ export function cardFace(c, deck, who = '') {
       h('div', { class: 'cf-emoji', text: c.emoji || '📣' }),
       h('div', { class: 'cf-title', text: c.title }),
       h('div', { class: 'cf-text', text: c.text }),
-      h('div', { class: 'cf-amt ' + (gain ? 'gain' : 'loss'), text: gain ? `La banque te verse ${euro(c.amount)}` : `Tu verses ${euro(c.amount)} dans la cagnotte` }),
+      h('div', { class: 'cf-amt ' + (gain ? 'gain' : 'loss'), text: gain ? `La banque ${mine ? 'te verse' : 'verse'} ${euro(c.amount)}${mine ? '' : ' à ' + who}` : `${mine ? 'Tu verses' : who + ' verse'} ${euro(c.amount)} dans la cagnotte` }),
       who ? h('div', { class: 'cf-who', text: `pour ${who}` }) : null);
   }
   return h('div', { class: 'cf deal-card' },
@@ -467,28 +513,48 @@ export function cardFace(c, deck, who = '') {
 async function paydayFx(e) {
   const ov = $('#payday-ov');
   const done = e.stage === 'done';
+  const mine = isMine(e.p);
   const lines = e.lines || [];
   const total = lines.reduce((a, l) => a + l.delta, 0);
   const list = h('div', { class: 'pd-lines' });
   const box = h('div', { class: 'pd-receipt' },
     h('div', { class: 'pd-head' }, h('span', { text: done ? '🧾' : '💸' }), h('b', { text: done ? `Bilan du mois — ${nameOf(e.p)}` : `JOUR DE PAYE — ${nameOf(e.p)}` })),
     list,
-    h('div', { class: 'pd-total' }, h('span', { text: done ? 'Total du Jour de paye' : 'Pour l’instant' }), h('b', { class: total >= 0 ? 'gain' : 'loss', text: signed(total) })));
-  ov.replaceChildren(box); ov.classList.add('show');
+    h('div', { class: 'pd-total' }, h('span', { text: done ? 'Total du Jour de paye' : 'Pour l’instant' }), h('b', { class: total >= 0 ? 'gain' : 'loss', text: signed(total) })),
+    done ? h('div', { class: 'pd-now' }, h('span', { text: 'Cash maintenant' }), h('b', { text: euro(U.view.cash[e.p] ?? 0) })) : null);
+  setTicker(done ? `Bilan du mois de ${nameOf(e.p)}` : `Jour de paye de ${nameOf(e.p)}`, colorOf(e.p));
+  ov.onclick = null; ov.replaceChildren(box); ov.classList.add('show');
+  // un clic pendant le défilé affiche d'un coup les lignes restantes
+  let skip = false; const t0 = performance.now();
+  ov.onclick = () => { if (performance.now() - t0 > fx.T(600)) skip = true; };
   if (!done) fx.sfx('cash');
   for (const l of lines) {
     const covered = /couvert/i.test(l.label) && l.delta === 0;
     list.append(h('div', { class: 'pd-line' + (covered ? ' covered' : '') }, h('span', { text: l.label }), h('b', { class: l.delta > 0 ? 'gain' : l.delta < 0 ? 'loss' : 'muted', text: covered ? 'assuré ✓' : signed(l.delta) })));
     fx.sfx('tick');
-    await fx.wait(done ? 220 : 300);
+    if (!skip) await fx.holdFor(ov, 600);
   }
   if (!lines.length) list.append(h('div', { class: 'pd-line muted' }, h('span', { text: 'Rien de spécial ce mois-ci' })));
-  await new Promise((r) => { const t = setTimeout(r, fx.T(done ? 1700 : 1200)); ov.onclick = () => { clearTimeout(t); r(); }; });
-  ov.classList.remove('show');
+  ov.onclick = null;
+  if (mine) {
+    // mon bilan reste jusqu'à « Continuer » (30 s max, quelle que soit la vitesse)
+    const ok = h('button', { class: 'btn primary pd-ok', text: 'Continuer ✓' });
+    box.append(ok);
+    const shown = performance.now();
+    await new Promise((r) => {
+      const t = setTimeout(r, 30000 * fx.FX.speed);
+      ok.onclick = () => { if (performance.now() - shown > 500 * fx.FX.speed) { clearTimeout(t); r(); } };
+    });
+  } else await fx.holdFor(ov, done ? 5000 : 3500, 700);
+  ov.onclick = null; ov.classList.remove('show'); ov.replaceChildren();
   await fx.wait(150);
 }
 
 /* ═════════════════════ plateau ═════════════════════ */
+/** sous-titre court des cases où un montant compte (la phrase complète est dans l'infobulle et la règle) */
+const CELL_SUB = { caisse: '−150 € chacun', anniversaire: '+150 € par joueur', loterie: 'Mise : 100 €', paye: 'STOP ! +1 500 €', heure: 'Une case en arrière' };
+/** libellés courts pour téléphone */
+const CELL_SHORT = { caisse: 'Campagne', heure: 'Heure −1', news: 'News', dimanche: 'Canapé', loterie: 'Loto', anniversaire: 'Anniv', paye: 'PAYE', acquisition: 'Bon plan', vendez: 'Revends' };
 function buildBoard() {
   if (U.boardBuilt) return;
   const board = $('#board');
@@ -501,11 +567,11 @@ function buildBoard() {
       return el;
     }
     el.append(
-      h('span', { class: 'num', text: String(i) }),
-      h('span', { class: 'dow', text: dayName(i).slice(0, 3) }),
-      h('span', { class: 'ic', trustedHtml: ICONS[b.type] || '' }),
-      h('span', { class: 'lbl', text: b.label }),
-      h('span', { class: 'sub', text: b.type === 'notifs' ? `×${b.n}` : b.sub }));
+      h('span', { class: 'art', trustedHtml: cellArt(b, i) }),
+      h('span', { class: 'date' }, h('span', { class: 'dow', text: dayName(i).slice(0, 3) }), h('span', { class: 'num', text: String(i) })),
+      h('span', { class: 'cap' },
+        h('span', { class: 'lbl' }, h('span', { class: 'lg', text: b.type === 'notifs' ? `${b.n} notif${b.n > 1 ? 's' : ''}` : b.label }), h('span', { class: 'sm', text: b.type === 'notifs' ? `${b.n} notif${b.n > 1 ? 's' : ''}` : CELL_SHORT[b.type] || b.label })),
+        CELL_SUB[b.type] ? h('span', { class: 'sub', text: CELL_SUB[b.type] }) : null));
     if (i === 23) { el.append(h('span', { class: 'flag' })); el.title += ' · Épargne fermée à partir du 23'; }
     return el;
   };
@@ -529,7 +595,9 @@ function cellRect(pos) {
   const br = board.getBoundingClientRect(), r = c.getBoundingClientRect();
   return { x: r.left - br.left, y: r.top - br.top, w: r.width, h: r.height };
 }
-function pawnSize() { const r = cellRect(1); return Math.max(16, Math.min(30, Math.round(Math.min(r.w, r.h) * 0.3))); }
+function pawnSize() { const r = cellRect(1); return Math.max(24, Math.min(30, Math.round(Math.min(r.w, r.h) * 0.3))); }
+/** hauteur du bandeau titre : les pions se posent juste au-dessus */
+function capH(pos) { const c = $(`#board .cell[data-pos="${pos}"] .cap`); return c ? c.offsetHeight : 0; }
 function slotXY(pos, k, n) {
   const r = cellRect(pos), S = pawnSize();
   if (pos === 0) {
@@ -539,7 +607,7 @@ function slotXY(pos, k, n) {
   const cols = Math.min(3, n), row = Math.floor(k / cols), col = k % cols;
   const gap = Math.min(S * 1.05, (r.w - 4) / cols);
   const x = r.x + (r.w - (cols - 1) * gap - S) / 2 + col * gap;
-  const y = r.y + r.h - S - 4 - (Math.ceil(n / cols) - 1 - row) * S * 0.75;
+  const y = r.y + r.h - S - capH(pos) - 4 - (Math.ceil(n / cols) - 1 - row) * S * (n > 3 ? 0.55 : 0.75);
   return { x, y };
 }
 function occupants(pos, posMap) { return U.state.players.filter((p) => posMap[p.id] === pos).map((p) => p.id); }
@@ -579,21 +647,25 @@ async function movePawn(pid, steps, back, from) {
     U.view.pos[pid] = s;
     const b = last ? pawnTarget(pid, U.view.pos) : center(s);
     fx.sfx('hop');
-    await fx.hopTo(el, a, b, jump ? 520 : back ? 300 : 190, jump ? 90 : back ? 30 : 22);
+    await fx.hopTo(el, a, b, jump ? 850 : back ? 600 : 300, jump ? 90 : back ? 30 : 22);
     a = b; cur = s;
   }
   el.classList.remove('moving');
   placePawns();
   pulseCell(cur);
+  await fx.wait(250);
 }
 const MOMENTS = {
   anniversaire: ['🎂', 'Bon anniversaire !', (n) => `Chaque joueur offre ${euro(R.BIRTHDAY || 150)} à ${n}`, '#ff8fb1'],
-  caisse: ['🗳️', 'Caisse électorale', () => `Tout le monde verse ${euro(R.CAISSE || 150)} dans la cagnotte`, '#ff7a1a'],
+  caisse: ['🗳️', 'Campagne électorale', () => `Tout le monde verse ${euro(R.CAISSE || 150)} dans la cagnotte`, '#ff7a1a'],
   loterie: ['🎟️', 'Loto du groupe !', () => 'La banque met 1 000 € en jeu — misez 100 €', '#16c784'],
   heure: ['🕐', 'Changement d’heure', () => 'Tout le monde recule d’une case !', '#2f7bff'],
   dimanche: ['😴', 'Dimanche', (n) => `${n} se repose. Rien à faire.`, '#b9e3ff'],
   paye: ['💸', 'JOUR DE PAYE', (n) => `${n} s’arrête au 31 : salaire, intérêts, factures`, '#ffd23f'],
-  vendez: ['🏷️', 'Revends !', (n) => `${n} peut revendre une acquisition`, '#ff7a1a'],
+  vendez: ['🏷️', (p) => (p && p.acq.length ? 'Revends !' : 'Rien à revendre'), (n, p) => (p && p.acq.length ? `${n} peut revendre une acquisition` : `${n} n’a aucune acquisition : on passe`), '#ff7a1a'],
+  notifs: ['📱', 'Notifs', (n, p, b) => `${n} pioche ${b.n} notif${b.n > 1 ? 's' : ''} : pub, facture ou assurance`, '#7db0ff'],
+  news: ['📣', 'Breaking news', (n) => `${n} pioche un événement : à payer ou à encaisser`, '#ffd23f'],
+  acquisition: ['🛍️', 'Bon plan', (n) => `${n} peut acheter un objet pour le revendre plus cher`, '#5fd9a2'],
 };
 function landMoment(e, all, idx) {
   const b = BOARD[e.to]; if (!b) return;
@@ -601,8 +673,8 @@ function landMoment(e, all, idx) {
   const m = MOMENTS[b.type]; if (!m) return;
   const nextMove = all.slice(idx + 1).find((x) => x.t === 'move' && x.p === e.p);
   if (nextMove && b.type === 'paye' && e.back) return; // recul depuis DÉPART : cadeau, pas un Jour de paye
-  if (b.type === 'dimanche' && e.p !== U.me) return;
-  return fx.cellMoment(m[0], m[1], m[2](nameOf(e.p)), { color: m[3], hold: b.type === 'paye' ? 800 : 650 });
+  const p = P(U.state, e.p);
+  return fx.cellMoment(m[0], typeof m[1] === 'function' ? m[1](p) : m[1], m[2](nameOf(e.p), p, b), { color: m[3] });
 }
 function pulseCell(pos) {
   const c = $(`#board .cell[data-pos="${pos}"]`); if (!c) return;
@@ -632,8 +704,8 @@ function renderAll() {
   if (U.state.phase === 'lobby') { showScreen('lobby'); renderLobby(); return; }
   hotseatPick();
   if (!U.view) U.view = initView(U.state);
-  renderPlayers(); placePawns(); renderCagnotte(); renderMe(); renderDock(); renderTicker(); renderHotseat();
-  $('#dock').classList.remove('waiting');
+  renderPlayers(); placePawns(); renderCagnotte(); renderMe(); renderDock(); renderTicker(); renderMoves(); renderHotseat();
+  if ($('#dock').classList.contains('waiting')) { $('#dock').classList.remove('waiting'); U.dockAt = performance.now(); }
   if (U.state.phase === 'ended' && !U.gameOverShown) showPodium();
 }
 
@@ -705,16 +777,56 @@ function renderPlayers(instant = false) {
   }
   $$('.pl', box).forEach((r) => { if (!P(st, r.dataset.pid)) r.remove(); });
   // ordre = ordre du tour
-  st.players.forEach((p) => box.append(box.querySelector(`[data-pid="${p.id}"]`)));
+  st.players.forEach((p, i) => { const el = box.querySelector(`[data-pid="${p.id}"]`); if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null); });
+  // mobile : la bande des joueurs suit le joueur actif
+  if (cur && U.shownTurn !== cur.id && box.scrollWidth > box.clientWidth + 2) {
+    const el = box.querySelector(`[data-pid="${cur.id}"]`);
+    box.scrollTo({ left: el.offsetLeft - box.offsetLeft - (box.clientWidth - el.offsetWidth) / 2, behavior: 'smooth' });
+  }
+  if (cur) U.shownTurn = cur.id;
 }
 
 /* — ticker (ce que fait le joueur actif) — */
 function setTicker(text, color) { const t = $('#ticker'); t.replaceChildren(h('i', { class: 'tk-dot' }), h('span', { text })); t.style.setProperty('--pc', color || '#111'); }
+/* — récap « Dernier coup » : une ligne sous le bandeau, les 8 derniers coups au clic — */
+function noteMove(e, idx) {
+  if (e.t === 'roll' && e.why === 'move') { U.moves.unshift({ p: e.p, dice: e.value, bits: [], net: {} }); U.moves.length = Math.min(U.moves.length, 8); }
+  const m = U.moves[0]; if (!m) return;
+  const who = (pid) => (pid === m.p ? '' : nameOf(pid) + ' '); // sujet omis si c'est le joueur du coup
+  const add = (t) => m.bits.push(t);
+  const c = e.t === 'card' ? card(e.info || e.card) : null;
+  const q = c ? (/[«»]/.test(c.title) ? c.title : `« ${c.title} »`) : '';
+  if (e.t === 'move' && (e.back || e.steps.length > 1 || Math.abs(e.to - e.from) === 1)) { const b = BOARD[e.to]; add(`${who(e.p)}${e.back ? 'recule sur' : '→'} ${b.label}${e.to ? ` (${e.to})` : ''}`); }
+  else if (c && e.action === 'draw') add(e.deck === 'courrier' ? `${q}${BILL_KINDS.has(c.kind) ? ` (${euro(c.amount)} à payer le 31)` : ''}` : q);
+  else if (c && e.action === 'buy') add('acheté');
+  else if (c && e.action === 'sell') add(`revend ${q}`);
+  else if (c && e.action === 'keep') add('assurance gardée');
+  else if (c && e.action === 'discard' && idx === 0) add('refusé');
+  else if (e.t === 'jackpot') add('rafle la cagnotte');
+  else if (e.t === 'loan') add(`${who(e.p)}emprunte ${euro(e.tranches * R.LOAN_TRANCHE)}`);
+  else if (e.t === 'money') m.net[e.p] = (m.net[e.p] || 0) + e.delta;
+  else return;
+  renderMoves();
+}
+function moveEl(m) {
+  const net = Object.entries(m.net).filter(([, d]) => d).sort(([a], [b]) => (b === m.p) - (a === m.p));
+  return [h('i', { class: 'lm-dot', style: `background:${colorOf(m.p)}` }), h('b', { text: nameOf(m.p) }), h('span', { class: 'lm-die', text: `🎲 ${m.dice}` }),
+    h('span', { class: 'lm-net' }, net.map(([pid, d]) => h('b', { class: d > 0 ? 'gain' : 'loss', text: (pid === m.p ? '' : nameOf(pid) + ' ') + signed(d) }))),
+    h('span', { class: 'lm-txt', text: m.bits.join(' · ') })];
+}
+function renderMoves() {
+  const row = $('#lastmove-row'); if (!row) return;
+  if (!U.moves.length) { $('#lastmove').replaceChildren(h('small', { text: 'Dernier coup : rien pour l’instant' })); return; }
+  $('#lastmove').replaceChildren(h('small', { text: 'Dernier coup' }), ...moveEl(U.moves[0]), h('span', { class: 'lm-more', text: U.movesOpen ? '▴' : '▾' }));
+  $('#lastmove').setAttribute('aria-expanded', String(!!U.movesOpen));
+  const list = $('#lastmove-list'); list.hidden = !U.movesOpen;
+  if (U.movesOpen) list.replaceChildren(...U.moves.map((m) => h('div', { class: 'lm-item' }, moveEl(m))));
+}
 function describePending(st) {
   const pd = st.pending; if (!pd) return st.phase === 'ended' ? 'Partie terminée !' : '…';
   const n = (id) => (P(st, id) || {}).name || '?';
   switch (pd.kind) {
-    case 'roll': return `${n(pd.player)} doit lancer le dé`;
+    case 'roll': return pd.player === U.me ? 'À toi : lance le dé' : `${n(pd.player)} va lancer le dé…`;
     case 'acquisition': { const c = card(pd.card); return `${n(pd.player)} hésite à acheter « ${c.title} » (${euro(c.cost)})`; }
     case 'insurance': { const c = card(pd.card); return `${n(pd.player)} réfléchit : garder « ${c.title} » (${euro(c.amount)}) ?`; }
     case 'sell': return `${n(pd.player)} choisit quoi revendre`;
@@ -749,15 +861,16 @@ function renderMe() {
       h('div', null, h('small', { text: 'Prêts' }), h('b', { class: p.loans ? 'loss' : '', text: p.loans ? `${p.loans} × 1 500 €` : '0' }))),
     h('div', { class: 'bank-row' }, amtIn('dep-amt', 'Montant', p.cash),
       h('button', { class: 'btn small', disabled: !canDep, onclick: () => { const a = readAmt('#dep-amt'); if (a) act('deposit', { amount: a }); } , text: 'Déposer' }),
-      h('button', { class: 'btn small ghost', disabled: !canDep, onclick: () => act('deposit', { amount: p.cash }), text: 'Tout' })),
+      sureBtn('Tout', 'btn small ghost all', !canDep, () => act('deposit', { amount: p.cash }))),
+    h('p', { class: 'hint', text: `🐷 ${euro(R.SAVINGS_STEP)} placés = +${euro(R.SAVINGS_RATE_PER_STEP)} le 31` }),
     !canDep && depWhy ? h('p', { class: 'hint warn', text: '🔒 ' + depWhy }) : null,
     h('div', { class: 'bank-row' }, amtIn('wd-amt', 'Montant', p.savings),
       h('button', { class: 'btn small', disabled: !L.includes('withdraw'), onclick: () => { const a = readAmt('#wd-amt'); if (a) act('withdraw', { amount: a }); }, text: 'Retirer' }),
       h('span', { class: 'hint', text: `frais ${euro(R.WITHDRAW_FEE)}` })),
     h('div', { class: 'bank-row' },
-      h('button', { class: 'btn small', disabled: !L.includes('loan'), onclick: () => act('loan', { tranches: 1 }), text: '＋ Emprunter 1 500 €' }),
+      sureBtn('＋ Emprunter 1 500 €', 'btn small', !L.includes('loan'), () => act('loan', { tranches: 1 })),
       ruleBtn('prets', '📖 Prêts'),
-      h('span', { class: 'hint', text: '10 %/mois' })));
+      h('span', { class: 'hint', text: `${euro(LOAN_COST)} d’intérêts par mois et par prêt, dès le mois suivant` })));
   const capital = capitalOf(p);
   const sum = h('div', { class: 'me-sum' },
     h('span', { text: 'Capital ' }), h('b', { class: capital >= 0 ? 'gain' : 'loss', text: euro(capital) }),
@@ -807,6 +920,23 @@ function readAmt(sel, min = 10) {
   if (!v || v < min) { fx.toast('Indique un montant', { kind: 'error' }); return 0; }
   return v;
 }
+/** Bouton à deux appuis : le premier demande confirmation (3 s), le second agit. */
+function sureBtn(text, cls, disabled, fn) {
+  let at = 0, t = 0;
+  const b = h('button', { class: cls, disabled: disabled || null, text, onclick: () => {
+    const now = performance.now();
+    if (!at) { at = now; b.style.width = b.offsetWidth + 'px'; b.textContent = 'Confirmer ?'; b.classList.add('sure'); t = setTimeout(() => { at = 0; b.textContent = text; b.classList.remove('sure'); }, 3500); return; }
+    if (now - at < 400 * Math.min(1, fx.FX.speed)) return; // double-tap ≠ confirmation
+    clearTimeout(t); at = 0; b.textContent = text; b.classList.remove('sure'); fn();
+  } });
+  return b;
+}
+/** Place occupée par le panneau de décision en bas d'écran (mobile) : les messages se posent au-dessus. */
+function dockSpace() {
+  const d = $('#dock'); const sheet = !d.hidden && innerWidth < 900;
+  document.body.style.setProperty('--dockh', (sheet ? d.offsetHeight : 0) + 'px');
+  document.body.classList.toggle('dock-tall', sheet && d.offsetHeight > innerHeight * 0.45);
+}
 function act(type, payload = {}) {
   if (!U.me) return;
   U.sess.send({ type, player: U.me, ...payload });
@@ -828,13 +958,14 @@ function renderDock() {
   dock.classList.toggle('mine', !!mine);
   dock.classList.toggle('min', U.dockMin);
   $('#dock-title').textContent = mine ? titleFor(pd, me) : describePending(st);
+  $('#dock-cash').textContent = `Cash : ${euro(me.cash)}`;
   const rb = $('#dock-rule'); rb.replaceChildren(ruleBtn(ruleId));
   $('#dock-min').textContent = U.dockMin ? '▴' : '▾';
   body.replaceChildren(content);
   if (mine && pd.kind !== 'auction' && !U.dockMin) { const f = body.querySelector('.btn.primary'); if (f && matchMedia('(pointer:fine)').matches) f.focus({ preventScroll: true }); }
 }
 function titleFor(pd, me) {
-  return { roll: 'À toi de jouer !', acquisition: 'Bon plan : tu achètes ?', insurance: 'Assurance : tu la gardes ?', sell: 'Revends ! Une acquisition à vendre ?', lottery: 'Loto du groupe 🎟️', payday: 'Ton Jour de paye 💸', auction: 'Enchères 🔨' }[pd.kind] || 'Décision';
+  return { roll: 'Lance le dé !', acquisition: 'Bon plan : tu achètes ?', insurance: 'Assurance : tu la gardes ?', sell: 'Revends ! Une acquisition à vendre ?', lottery: 'Loto du groupe 🎟️', payday: 'Ton Jour de paye 💸', auction: 'Enchères 🔨' }[pd.kind] || 'Décision';
 }
 function dockSpectator(pd) {
   const st = U.state;
@@ -866,8 +997,15 @@ function dockMine(pd, me, L) {
         opts.push(h('button', { class: 'btn ' + (opts.length ? 'ghost' : 'primary'), text: `Emprunter ${euro(tr * R.LOAN_TRANCHE)} puis acheter`, onclick: () => actSeq([['loan', { tranches: tr }], ['buy', {}]]) }));
       }
       opts.push(B('Laisser passer', 'pass', {}, 'ghost'));
+      const VENDEZ = BOARD.map((b, i) => (b.type === 'vendez' ? i : 0)).filter(Boolean);
+      const next = VENDEZ.find((i) => i > me.pos), last = me.monthsDone + 1 >= st.months;
       return h('div', null, miniDeal(c),
-        need > 0 ? h('p', { class: 'hint warn', text: `Il te manque ${euro(need)} en cash.` }) : null,
+        h('div', { class: 'deal-info' },
+          h('p', null, h('b', { class: 'gain', text: `Gain possible +${euro(c.value - c.cost)}` }), need <= 0 ? ` · il te restera ${euro(me.cash - c.cost)}` : ''),
+          next || !last ? h('p', { text: `Prochaine case « Revends ! » : le ${next || VENDEZ[0] + ' du mois prochain'}` }) : null,
+          last ? h('p', { class: 'warn', text: next ? '⚠️ Dernier mois : pas revendu avant le 31 = perdu.' : '⚠️ Dernier mois et plus de case « Revends ! » devant toi : tu ne pourras sans doute pas le revendre.' }) : null,
+          h('p', { class: 'muted', text: `Commission : à la revente, tout le monde lance le dé et le plus haut gagne ${euro(c.commission)}, payés par la banque.` })),
+        need > 0 ? h('p', { class: 'hint warn', text: `Il te manque ${euro(need)} en cash. Un prêt coûte ${euro(LOAN_COST)} d’intérêts par mois, dès le mois suivant.` }) : null,
         h('div', { class: 'btns' }, opts));
     }
     case 'insurance': {
@@ -910,12 +1048,14 @@ function dockMine(pd, me, L) {
       const due = bills.filter((b) => !b.covered).reduce((a, b) => a + b.amount, 0);
       const sellables = [...me.acq, ...(me.ins || [])].map(card).filter(Boolean);
       const half = (c) => Math.floor((c.cost != null ? c.cost : c.amount) / 2);
+      const billRow = (b) => h('div', { class: 'pd-line' + (b.covered ? ' covered' : '') }, h('span', { text: b.label }), h('b', { class: b.covered ? 'muted' : 'loss', text: b.covered ? 'assuré ✓' : '−' + euro(b.amount) }));
+      const fold = bills.length > 4 ? 3 : 4; // au-delà de 4, le reste est replié
       const maxRepay = Math.min(me.loans, Math.floor(me.cash / R.LOAN_TRANCHE));
       const sel = h('select', { id: 'repay-n' }, Array.from({ length: maxRepay }, (_, i) => h('option', { value: i + 1, text: `${i + 1} × 1 500 €` })));
       return h('div', { class: 'payday' },
         h('div', { class: 'pd-mini' }, (pd.lines || []).map((l) => h('div', { class: 'pd-line' }, h('span', { text: l.label }), h('b', { class: l.delta >= 0 ? 'gain' : 'loss', text: signed(l.delta) })))),
         h('div', { class: 'sec-h' }, h('b', { text: `Factures du mois : ${euro(due)}` }), ruleBtn('factures', '📖')),
-        h('div', { class: 'pd-bills' }, bills.length ? bills.map((b) => h('div', { class: 'pd-line' + (b.covered ? ' covered' : '') }, h('span', { text: b.label }), h('b', { class: b.covered ? 'muted' : 'loss', text: b.covered ? 'assuré ✓' : '−' + euro(b.amount) }))) : h('small', { class: 'muted', text: 'Aucune facture 🎉' })),
+        h('div', { class: 'pd-bills' }, bills.length ? [bills.slice(0, fold).map(billRow), bills.length > fold ? h('details', null, h('summary', { text: `+ ${bills.length - fold} autres factures (${euro(bills.slice(fold).filter((b) => !b.covered).reduce((a, b) => a + b.amount, 0))})` }), bills.slice(fold).map(billRow)) : null] : h('small', { class: 'muted', text: 'Aucune facture 🎉' })),
         me.cash < due ? h('p', { class: 'hint warn', text: `Il te manque ${euro(due - me.cash)} : vends / mets aux enchères, ou un prêt automatique sera pris.` }) : null,
         L.includes('repay') ? h('div', { class: 'bank-row' }, h('span', { text: 'Rembourser' }), sel, h('button', { class: 'btn small', text: 'OK', onclick: () => act('repay', { tranches: Number(sel.value) }) }), ruleBtn('prets', '📖')) : null,
         sellables.length && !(L.includes('sellToBank') || L.includes('auctionStart')) ? h('p', { class: 'hint' }, 'Revente possible seulement si tu ne peux pas rembourser tes dettes. ', ruleBtn('encheres', '📖 Enchères')) : null,
@@ -932,13 +1072,14 @@ function dockMine(pd, me, L) {
       const inp = h('input', { id: 'bid-amt', type: 'number', inputmode: 'numeric', min, step: 50, value: min });
       return h('div', null,
         h('div', { class: 'mini' }, h('span', { class: 'big-emoji', text: c.emoji || '🔨' }), h('div', null, h('b', { text: c.title }), h('small', { text: `Vendeur : ${nameOf(pd.seller)} · ${c.value != null ? 'valeur ' + euro(c.value) : 'prime ' + euro(c.amount)}` }))),
-        h('div', { class: 'best' }, pd.best ? [h('small', { text: 'Meilleure offre' }), h('b', { style: `color:${colorOf(pd.best.player)}`, text: `${euro(pd.best.amount)} — ${nameOf(pd.best.player)}` })] : h('small', { text: 'Aucune offre pour l’instant (départ 50 €)' })),
+        h('div', { class: 'best' }, pd.best ? [h('small', { text: 'Meilleure offre' }), h('b', null, h('i', { class: 'lm-dot', style: `background:${colorOf(pd.best.player)};display:inline-block;margin-right:6px` }), `${euro(pd.best.amount)} — ${nameOf(pd.best.player)}`)] : h('small', { text: 'Aucune offre pour l’instant (départ 50 €)' })),
+        !seller && isBot(pd.seller) ? h('p', { class: 'hint', text: 'Prends ton temps : le vendeur attend quelques secondes après chaque offre avant d’adjuger.' }) : null,
         seller ? h('div', { class: 'btns' },
           h('button', { class: 'btn primary', disabled: !pd.best || null, text: pd.best ? `Adjuger ${euro(pd.best.amount)}` : 'En attente d’offres…', onclick: () => act('auctionClose') }),
           B('Annuler', 'auctionCancel', {}, 'ghost'))
           : L.includes('bid') ? h('div', { class: 'bank-row' }, inp,
             h('button', { class: 'btn primary small', text: 'Enchérir', onclick: () => { const a = Math.floor(Number(inp.value)); act('bid', { amount: a }); } }),
-            h('button', { class: 'btn small ghost', text: `+${euro(min)}`, onclick: () => act('bid', { amount: min }) }))
+            h('button', { class: 'btn small ghost', text: `Offrir ${euro(min)}`, onclick: () => act('bid', { amount: min }) }))
             : h('p', { class: 'muted', text: me.finished ? 'Tu as fini : tu ne peux plus enchérir.' : pd.best && pd.best.player === me.id ? 'Tu es le meilleur enchérisseur 😎' : 'Pas assez de cash pour enchérir.' }));
     }
   }
@@ -946,7 +1087,7 @@ function dockMine(pd, me, L) {
 }
 function miniDeal(c) {
   return h('div', { class: 'mini' }, h('span', { class: 'big-emoji', text: c.emoji || '🛍️' }),
-    h('div', null, h('b', { text: c.title }), h('small', { text: `Prix ${euro(c.cost)} · revente ${euro(c.value)} · commission ${euro(c.commission)}` })));
+    h('div', null, h('b', { text: c.title }), h('small', { text: `Prix ${euro(c.cost)} · se revend ${euro(c.value)}` })));
 }
 
 /* ═════════════════════ fil : chat + journal + transactions ═════════════════════ */
@@ -1013,18 +1154,20 @@ function renderLobby() {
     const months = h('div', { class: 'months' }, h('span', { text: 'Nombre de mois' }),
       ...[1, 2, 3, 4, 5, 6].map((m) => h('button', { class: 'chip' + (st.months === m ? ' on' : ''), text: String(m), onclick: () => U.sess.lobby('months', { months: m }) })));
     const nm = h('input', { id: 'local-name', placeholder: 'Prénom', maxlength: 16 });
-    ctl.replaceChildren(months,
+    ctl.replaceChildren(...[months,
       h('p', { class: 'hint', text: `≈ ${st.months * 20} min de jeu à 4 (≈ 20 min par mois)` }),
+      h('div', { class: 'months', id: 'lobby-pace' }, h('span', { text: 'Vitesse du jeu' }),
+        ...Object.entries(PACES).map(([id, x]) => h('button', { class: 'chip' + ((meta.pace || 'normal') === id ? ' on' : ''), 'data-pace': id, text: x.label, onclick: () => U.sess.lobby('pace', { pace: id }) }))),
       isLocal() ? null : h('div', { class: 'months' }, h('span', { text: '⏱️ Temps par décision' }),
-        ...[[0, 'Off'], [60, '60 s'], [90, '90 s'], [120, '2 min']].map(([v, l]) => h('button', { class: 'chip' + (((meta.timer || {}).sec ?? 90) === v ? ' on' : ''), text: l, onclick: () => U.sess.lobby('timer', { sec: v }) }))),
-      isLocal() ? null : h('p', { class: 'hint', text: 'Temps écoulé → le jeu joue l’action par défaut (lancer, passer, terminer). 3 fois de suite → un bot prend le relais jusqu’à son retour.' }),
+        ...TURN_CHOICES.map((v) => [v, !v ? 'Off' : v < 120 ? `${v} s` : `${v / 60} min`]).map(([v, l]) => h('button', { class: 'chip' + (((meta.timer || {}).sec ?? TURN_SEC) === v ? ' on' : ''), text: l, onclick: () => U.sess.lobby('timer', { sec: v }) }))),
+      isLocal() ? null : h('p', { class: 'hint', text: 'Le chrono part une fois les animations finies et les cartes lues. Temps écoulé → le jeu joue l’action par défaut (lancer, passer, terminer). 3 fois de suite → un bot prend le relais jusqu’à son retour.' }),
       h('div', { class: 'btns' },
         h('button', { class: 'btn', disabled: st.players.length >= R.MAX_PLAYERS || null, text: '🤖 Ajouter un bot', onclick: () => U.sess.lobby('addBot') }),
         isLocal() ? h('span', { class: 'inline' }, nm, h('button', { class: 'btn', disabled: st.players.length >= R.MAX_PLAYERS || null, text: '＋ Joueur sur cet écran', onclick: () => { U.sess.lobby('addLocal', { name: nm.value || 'Joueur ' + (st.players.length + 1) }); } })) : null),
-      h('button', { id: 'btn-start', class: 'btn primary xl', disabled: st.players.length < 2 || null, text: st.players.length < 2 ? 'Il faut au moins 2 joueurs' : `C’est parti ! (${st.players.length} joueurs)`, onclick: () => U.sess.lobby('start') }));
+      h('button', { id: 'btn-start', class: 'btn primary xl', disabled: st.players.length < 2 || null, text: st.players.length < 2 ? 'Il faut au moins 2 joueurs' : `C’est parti ! (${st.players.length} joueurs)`, onclick: () => U.sess.lobby('start') })].filter(Boolean));
   } else {
     const ts = (meta.timer || {}).sec;
-    ctl.replaceChildren(h('p', { class: 'wait', text: `⏳ En attente que l’hôte lance la partie… (${st.months} mois, ≈ ${st.months * 20} min à 4${ts ? `, ${ts} s par décision` : ', sans chrono'})` }));
+    ctl.replaceChildren(h('p', { class: 'wait', text: `⏳ En attente que l’hôte lance la partie… (${st.months} mois, ≈ ${st.months * 20} min à 4${ts ? `, ${ts} s par décision` : ', sans chrono'}, vitesse ${PACES[meta.pace || 'normal'].label})` }));
   }
 }
 
